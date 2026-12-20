@@ -1,6 +1,7 @@
 /* Rime Cabin realistic view. Off by default: startViewer creates it the first time the Realistic switch is
    turned on, and the plain view never touches it. It adds sky light and reflections, photo-scanned textures,
-   shaped terrain and peaks, conifers and aspens, summer grass and flowers, shaped winter snow, and a post pass
+   shaped terrain and peaks, conifers and aspens, summer grass and flowers, shaped winter snow of any depth,
+   weather (overcast, falling snow that builds up, rain), the ground the walk view stands on, and a post pass
    for ambient occlusion and filmic tone. Textures load from assets/textures/ next to the page; until they
    arrive, and if they never do, the same surfaces show in plain colors. */
 var REAL = (function () {
@@ -259,7 +260,7 @@ var REAL = (function () {
   // A clear high-altitude sky: deep blue overhead, hazy at the horizon, a glow around the sun and its disc.
   // Colors are linear light; sunSky() sets them from the sun's height.
   var SKY_F = [
-    'uniform vec3 uSun; uniform vec3 uZenith; uniform vec3 uHorizon; uniform vec3 uGlow; uniform vec3 uBelow; uniform float uDisc; uniform float uGain; uniform sampler2D uPk; varying vec3 vDir;',
+    'uniform vec3 uSun; uniform vec3 uZenith; uniform vec3 uHorizon; uniform vec3 uGlow; uniform vec3 uBelow; uniform float uDisc; uniform float uGain; uniform sampler2D uPk; uniform vec3 uOvc; uniform float uCover; varying vec3 vDir;',
     // fair-weather clouds on a flat layer: density from the peaks' noise texture, lit on the side toward the sun
     'float cloud( vec2 p ) { return texture2D( uPk, p * 0.21 + 0.2 ).r * 0.62 + texture2D( uPk, p * 0.57 + 0.37 ).r * 0.38; }',
     'void main() {',
@@ -275,7 +276,9 @@ var REAL = (function () {
     '    vec3 cc = mix( uHorizon * 0.9, sunW * 0.85 + uZenith * 0.55, lit ) + uGlow * 0.5 * pow( mu, 12.0 ) * ( 1.0 - cov );',
     '    c = mix( c, cc, cov * 0.9 );',
     '  }',
-    '  c += uGlow * uDisc * 60.0 * smoothstep( 0.99986, 0.99994, mu );',
+    // overcast: one gray, the color the ground fades to in the distance, with a little structure higher up
+    '  if ( uCover > 0.0 ) { float st = h > 0.0 ? ( cloud( d.xz / ( h + 0.25 ) * 0.5 ) - 0.55 ) * smoothstep( 0.02, 0.3, h ) : 0.0; c = mix( c, uOvc * ( 1.0 + 0.5 * st ), uCover ); }',
+    '  c += uGlow * uDisc * 60.0 * smoothstep( 0.99986, 0.99994, mu ) * ( 1.0 - uCover );',
     '  c = mix( c, uBelow, smoothstep( 0.0, -0.06, h ) );',
     '  gl_FragColor = vec4( c * uGain, 1.0 );',
     '  #include <tonemapping_fragment>',
@@ -283,7 +286,7 @@ var REAL = (function () {
     '}'].join('\n');
   var SKY_V = 'varying vec3 vDir; void main() { vec4 w = modelMatrix * vec4( position, 1.0 ); vDir = w.xyz - cameraPosition; gl_Position = projectionMatrix * viewMatrix * w; gl_Position.z = gl_Position.w; }';
   function skyMesh(T, u, disc, gain) {
-    var uni = { uSun: u.uSun, uZenith: u.uZenith, uHorizon: u.uHorizon, uGlow: u.uGlow, uBelow: u.uBelow, uPk: u.uPk, uDisc: { value: disc ? 1 : 0 }, uGain: { value: gain } };
+    var uni = { uSun: u.uSun, uZenith: u.uZenith, uHorizon: u.uHorizon, uGlow: u.uGlow, uBelow: u.uBelow, uPk: u.uPk, uOvc: u.uOvc, uCover: u.uCover, uDisc: { value: disc ? 1 : 0 }, uGain: { value: gain } };
     var m = new T.Mesh(new T.BoxGeometry(1, 1, 1), new T.ShaderMaterial({ uniforms: uni, vertexShader: SKY_V, fragmentShader: SKY_F, side: T.BackSide, depthWrite: false }));
     m.frustumCulled = false; m.renderOrder = -1000;
     return m;
@@ -626,10 +629,34 @@ var REAL = (function () {
   }
 
   /* ---------- winter snow ---------- */
+  // Snow depth in the open, in inches: the least and most the page offers, and ref, the depth the site's drifts,
+  // banks and roof blanket were first shaped at. The ground and roof are built at these three depths and blended
+  // between them on the GPU (morph targets), so the depth can change every frame at no cost.
+  var SNOW_IN = { min: 2, ref: 16, max: 72 }, SNOW_KEYS = [SNOW_IN.min / SNOW_IN.ref, 1, SNOW_IN.max / SNOW_IN.ref];
+  // how much of each of the three shapes a depth is
+  function snowMix(inches) {
+    var t;
+    if (inches <= SNOW_IN.ref) { t = clamp((inches - SNOW_IN.min) / (SNOW_IN.ref - SNOW_IN.min), 0, 1); return [1 - t, t, 0]; }
+    t = clamp((inches - SNOW_IN.ref) / (SNOW_IN.max - SNOW_IN.ref), 0, 1); return [0, 1 - t, t];
+  }
+  // One geometry from several sets of positions over the same triangles: the first is the base, the others morph
+  // targets. three.js blends positions and normals in the vertex shader, and its shadow pass follows.
+  function morphGeo(T, sets, uv, idx) {
+    var gs = [];
+    sets.forEach(function (pos) {
+      var m = new T.BufferGeometry(); m.setAttribute('position', new T.BufferAttribute(pos, 3));
+      m.setIndex(gs.length ? gs[0].index : idx); m.computeVertexNormals(); gs.push(m);
+    });
+    var g = gs[0]; g.setAttribute('uv', new T.BufferAttribute(uv, 2));
+    g.morphAttributes.position = gs.slice(1).map(function (m) { return m.attributes.position; });
+    g.morphAttributes.normal = gs.slice(1).map(function (m) { return m.attributes.normal; });
+    return g;
+  }
   // The roof blanket: one surface over every roof piece, rounded where it meets the rakes and the high eave,
-  // and curled over the low north eave where the snow creeps down against the snow rails.
+  // and curled over the low north eave where the snow creeps down against the snow rails. It is 15 in thick
+  // under 16 in of snow in the open, and grows more slowly past that (wind and the metal roof keep it to about 3 ft).
   function roofSnowGeo(T, R) {
-    var G = R.G, C = ENG.COS, S = ENG.SIN, rects = roofRects(R), TH = 1.25, RAD = 0.9, LP = 0.78;
+    var G = R.G, C = ENG.COS, S = ENG.SIN, rects = roofRects(R);
     var off = G.stackT + 0.03, N = [0, C, -S], OUT = [0, -S, -C];
     function lines(vals, step) {
       vals = vals.filter(function (v, i) { return vals.indexOf(v) === i; }).sort(function (a, b) { return a - b; });
@@ -656,45 +683,49 @@ var REAL = (function () {
       return Math.hypot(x - s[0] - dx * t, z - s[1] - dz * t);
     }
     function base(X, Z) { return [X - 16, G.rb(Z) + off * C, Z - 12 - off * S]; }
-    var pos = [], uv = [], idx = [], vid = new Int32Array(nx * nz).fill(-1), hv = new Float32Array(nx * nz);
-    for (j = 0; j < nz; j++) for (i = 0; i < nx; i++) {
-      if (!(inCell(i - 1, j - 1) || inCell(i, j - 1) || inCell(i - 1, j) || inCell(i, j))) continue;
-      var X = xs[i], Z = zs[j], d = 1e9;
-      for (var k = 0; k < segs.length; k++) { var dd = segDist(X, Z, segs[k]); if (dd < d) d = dd; }
-      var tt = Math.min(1, d / RAD), prof = Math.sqrt(1 - (1 - tt) * (1 - tt)), h = TH * prof * (1 + 0.07 * fbm(X / 9, Z / 9, 2));
-      var b = base(X, Z); hv[j * nx + i] = h; vid[j * nx + i] = pos.length / 3;
-      pos.push(b[0] + N[0] * h, b[1] + N[1] * h, b[2] + N[2] * h); uv.push(X / 6.5, Z / 6.5);
-    }
-    for (j = 0; j < nz - 1; j++) for (i = 0; i < nx - 1; i++) {
-      if (!inCell(i, j)) continue;
-      var a = vid[j * nx + i], bb = vid[j * nx + i + 1], c = vid[(j + 1) * nx + i + 1], dv = vid[(j + 1) * nx + i];
-      idx.push(a, dv, bb, bb, dv, c);
-    }
+    // how far each grid point is from the blanket's rounded edges
+    var edge = new Float32Array(nx * nz);
+    for (j = 0; j < nz; j++) for (i = 0; i < nx; i++) { var d = 1e9; for (var k = 0; k < segs.length; k++) { var dd = segDist(xs[i], zs[j], segs[k]); if (dd < d) d = dd; } edge[j * nx + i] = d; }
     // the curl: a profile swept along each run of north edge, from the top of the blanket out, down and back
     var PRO = [[0.45, 0.98], [0.8, 0.86], [1.0, 0.58], [1.05, 0.22], [0.98, -0.12], [0.86, -0.32], [0.7, -0.26], [0.55, -0.05], [0.4, 0.0], [0.0, 0.0]];
     north.sort(function (p, q) { return p[1] - q[1] || p[0] - q[0]; });
     var runs = [];
     north.forEach(function (s) { var last = runs[runs.length - 1]; if (last && last.j === s[1] && last.i1 === s[0]) last.i1 = s[0] + 1; else runs.push({ j: s[1], i0: s[0], i1: s[0] + 1 }); });
-    runs.forEach(function (rn) {
-      var rings = [];
-      for (var ii = rn.i0; ii <= rn.i1; ii++) {
-        var top = vid[rn.j * nx + ii], h = hv[rn.j * nx + ii], b = base(xs[ii], zs[rn.j]), ring = [top], k2 = h / TH;
-        PRO.forEach(function (pp) {
-          var sOut = pp[0] * LP * k2, up = pp[1] * h;
-          ring.push(pos.length / 3); pos.push(b[0] + OUT[0] * sOut + N[0] * up, b[1] + OUT[1] * sOut + N[1] * up, b[2] + OUT[2] * sOut + N[2] * up);
-          uv.push(xs[ii] / 6.5, (zs[rn.j] - sOut - up * 0.5) / 6.5);
-        });
-        rings.push(ring);
+    // the blanket TH ft thick: the same vertices and triangles at any thickness
+    function shape(TH) {
+      var RAD = 0.72 * TH, LP = 0.624 * TH, pos = [], uv = [], idx = [], vid = new Int32Array(nx * nz).fill(-1), hv = new Float32Array(nx * nz);
+      for (var j = 0; j < nz; j++) for (var i = 0; i < nx; i++) {
+        if (!(inCell(i - 1, j - 1) || inCell(i, j - 1) || inCell(i - 1, j) || inCell(i, j))) continue;
+        var X = xs[i], Z = zs[j];
+        var tt = Math.min(1, edge[j * nx + i] / RAD), prof = Math.sqrt(1 - (1 - tt) * (1 - tt)), h = TH * prof * (1 + 0.07 * fbm(X / 9, Z / 9, 2));
+        var b = base(X, Z); hv[j * nx + i] = h; vid[j * nx + i] = pos.length / 3;
+        pos.push(b[0] + N[0] * h, b[1] + N[1] * h, b[2] + N[2] * h); uv.push(X / 6.5, Z / 6.5);
       }
-      for (var r = 0; r < rings.length - 1; r++) for (var p = 0; p < PRO.length; p++) {
-        var A = rings[r][p], B = rings[r + 1][p], Cc = rings[r][p + 1], D = rings[r + 1][p + 1];
-        idx.push(A, B, Cc, B, D, Cc);
+      for (j = 0; j < nz - 1; j++) for (i = 0; i < nx - 1; i++) {
+        if (!inCell(i, j)) continue;
+        var a = vid[j * nx + i], bb = vid[j * nx + i + 1], c = vid[(j + 1) * nx + i + 1], dv = vid[(j + 1) * nx + i];
+        idx.push(a, dv, bb, bb, dv, c);
       }
-    });
-    var g = new T.BufferGeometry();
-    g.setAttribute('position', new T.Float32BufferAttribute(pos, 3)); g.setAttribute('uv', new T.Float32BufferAttribute(uv, 2));
-    g.setIndex(idx); g.computeVertexNormals();
-    return g;
+      runs.forEach(function (rn) {
+        var rings = [];
+        for (var ii = rn.i0; ii <= rn.i1; ii++) {
+          var top = vid[rn.j * nx + ii], h = hv[rn.j * nx + ii], b = base(xs[ii], zs[rn.j]), ring = [top], k2 = h / TH;
+          PRO.forEach(function (pp) {
+            var sOut = pp[0] * LP * k2, up = pp[1] * h;
+            ring.push(pos.length / 3); pos.push(b[0] + OUT[0] * sOut + N[0] * up, b[1] + OUT[1] * sOut + N[1] * up, b[2] + OUT[2] * sOut + N[2] * up);
+            uv.push(xs[ii] / 6.5, (zs[rn.j] - sOut - up * 0.5) / 6.5);
+          });
+          rings.push(ring);
+        }
+        for (var r = 0; r < rings.length - 1; r++) for (var p = 0; p < PRO.length; p++) {
+          var A = rings[r][p], B = rings[r + 1][p], Cc = rings[r][p + 1], D = rings[r + 1][p + 1];
+          idx.push(A, B, Cc, B, D, Cc);
+        }
+      });
+      return { pos: new Float32Array(pos), uv: new Float32Array(uv), idx: idx };
+    }
+    var sh = SNOW_KEYS.map(function (s) { return shape(1.25 * (s < 1 ? s : 1 + 0.42 * (s - 1))); });
+    return morphGeo(T, sh.map(function (o) { return o.pos; }), sh[1].uv, sh[1].idx);
   }
   function moundGeo(T, S) {
     var m = S.mound, pad = 7, x0 = Math.floor(m.x0 - pad), x1 = Math.ceil(m.x1 + pad), z0 = Math.floor(m.z0 - pad), z1 = Math.ceil(m.z1 + pad);
@@ -709,41 +740,57 @@ var REAL = (function () {
     g.setIndex(idx); g.computeVertexNormals();
     return g;
   }
-  // Ground snow: about 16 in settled, drifted against the lee (east) side of the buildings, scoured on the
-  // windward side, thin under the roofs, wells around the trees, gravel plowed with windrows, and a plow pile.
-  function groundSnowGeo(T, S, trees, step) {
-    var x0 = -156, x1 = 140, z0 = -138, z1 = 122, nx = Math.round((x1 - x0) / step) + 1, nz = Math.round((z1 - z0) / step) + 1;
-    var pile = [-55, -29], lee = [0.86, -0.5], pos = new Float32Array(nx * nz * 3), uv = new Float32Array(nx * nz * 2), dep = new Float32Array(nx * nz), idx = [];
-    var near = trees.filter(function (t) { return t.x > x0 - 10 && t.x < x1 + 10 && t.z > z0 - 10 && t.z < z1 + 10; });
+  // Ground snow: drifted against the lee (east) side of the buildings, scoured on the windward side, thin
+  // under the roofs, wells around the trees, gravel plowed with windrows, and a plow pile.
+  // snowSite() gathers what a point's depth depends on, and snowDepth() turns that into a depth in ft for
+  // s = depth in the open / 16 in. At s = 1 it is the site as first shaped; under less snow everything shrinks
+  // with it; under more, the drifts, banks and pile grow wider as well as taller, so no slope gets steeper than
+  // snow can stand. The mesh and the walk view's eye height both come from these two, so they agree.
+  var SNOW_BOX = { x0: -156, x1: 140, z0: -138, z1: 122 }, PILE = [-55, -29], LEE = [0.86, -0.5];
+  function snowSite(S, near, x, z, q) {
+    q.inB = S.build.some(function (r) { return x > r.x0 && x < r.x1 && z > r.z0 && z < r.z1; });
+    if (q.inB) return q;
+    q.f1 = fbm(x / 50, z / 50, 3); q.f2 = fbm(x / 6, z / 6, 2);
+    var nb = nearest(S.build, x, z), r = nb.r, qx = clamp(x, r.x0, r.x1), qz = clamp(z, r.z0, r.z1), dl = Math.hypot(x - qx, z - qz) || 1;
+    q.bd = nb.d; q.dot = ((x - qx) * LEE[0] + (z - qz) * LEE[1]) / dl;
+    q.nr = nearest(S.roof, x, z).d; q.np = nearest(S.plow, x, z).d;
+    q.well = 1;
+    for (var i = 0; i < near.length; i++) { var t = near[i], dd = Math.hypot(x - t.x, z - t.z); if (dd < t.rad + 2) q.well *= 0.45 + 0.55 * sstep(0.8, t.rad + 2, dd); }
+    q.pr = Math.hypot(x - PILE[0], z - PILE[1]); q.pf = 1 + 0.15 * fbm(x / 3, z / 3, 2);
+    // the outer 70 ft eases down to a hair above the terrain and ends level with it, so the two meet with no crease
+    q.rim = sstep(0, 70, Math.min(x - SNOW_BOX.x0, SNOW_BOX.x1 - x, z - SNOW_BOX.z0, SNOW_BOX.z1 - z));
+    return q;
+  }
+  function snowDepth(q, s) {
+    if (q.inB) return -1.2;
+    var lo = Math.min(s, 1), w = Math.sqrt(Math.max(s, 1)); // w: how much wider the shapes are than at 16 in
+    var D = s * (1.32 + 0.22 * q.f1 + 0.05 * q.f2);
+    D += 1.15 * (lo + 0.5 * (s - lo)) * Math.max(0, q.dot) * Math.exp(-Math.pow((q.bd - 3.4 * w) / (2.5 * w), 2)) - 0.4 * Math.min(s, 2.5) * Math.max(0, -q.dot) * Math.exp(-Math.pow(q.bd / (2.6 * w), 2));
+    D = D * sstep(0, 2.6 * w, q.nr) + 0.03;
+    D *= q.well;
+    if (q.np === 0) D = -0.14;
+    else {
+      D += 1.7 * lo * Math.pow(w, 0.5) * Math.exp(-Math.pow((q.np - 1.9 * w) / (1.25 * w), 2)) * sstep(0.5, 2.5, q.nr);
+      if (s > 1) D = 0.02 + (D - 0.02) * sstep(0, 0.7 * (s - 1), q.np); // the plow's cut bank leans back as it gets taller
+    }
+    D += 4.6 * lo * Math.sqrt(w) * Math.exp(-Math.pow(q.pr / (6.2 * Math.sqrt(w)), 2)) * q.pf;
+    return 0.02 + (D - 0.02) * q.rim;
+  }
+  function groundSnowGeo(T, S, near, step) {
+    var x0 = SNOW_BOX.x0, z0 = SNOW_BOX.z0, nx = Math.round((SNOW_BOX.x1 - x0) / step) + 1, nz = Math.round((SNOW_BOX.z1 - z0) / step) + 1;
+    var sets = SNOW_KEYS.map(function () { return new Float32Array(nx * nz * 3); }), uv = new Float32Array(nx * nz * 2), inB = new Uint8Array(nx * nz), idx = [], q = {};
     for (var j = 0; j < nz; j++) for (var i = 0; i < nx; i++) {
-      var x = x0 + i * step, z = z0 + j * step, k = j * nx + i, D;
-      var inB = S.build.some(function (r) { return x > r.x0 && x < r.x1 && z > r.z0 && z < r.z1; });
-      if (inB) D = -1.2;
-      else {
-        D = 1.32 + 0.22 * fbm(x / 50, z / 50, 3) + 0.05 * fbm(x / 6, z / 6, 2);
-        var nb = nearest(S.build, x, z), r = nb.r, qx = clamp(x, r.x0, r.x1), qz = clamp(z, r.z0, r.z1), dl = Math.hypot(x - qx, z - qz) || 1;
-        var dot = ((x - qx) * lee[0] + (z - qz) * lee[1]) / dl;
-        D += 1.15 * Math.max(0, dot) * Math.exp(-Math.pow((nb.d - 3.4) / 2.5, 2)) - 0.4 * Math.max(0, -dot) * Math.exp(-Math.pow(nb.d / 2.6, 2));
-        var nr = nearest(S.roof, x, z).d; D = D * sstep(0, 2.6, nr) + 0.03;
-        near.forEach(function (t) { var dd = Math.hypot(x - t.x, z - t.z); if (dd < t.rad + 2) D *= 0.45 + 0.55 * sstep(0.8, t.rad + 2, dd); });
-        var np = nearest(S.plow, x, z).d;
-        if (np === 0) D = -0.14;
-        else D += 1.7 * Math.exp(-Math.pow((np - 1.9) / 1.25, 2)) * sstep(0.5, 2.5, nr);
-        var pr = Math.hypot(x - pile[0], z - pile[1]); D += 4.6 * Math.exp(-Math.pow(pr / 6.2, 2)) * (1 + 0.15 * fbm(x / 3, z / 3, 2));
-        // the outer 70 ft eases down to a hair above the terrain and ends level with it, so the two meet with no crease
-        var rim = sstep(0, 70, Math.min(x - x0, x1 - x, z - z0, z1 - z)); D = 0.02 + (D - 0.02) * rim;
-      }
-      dep[k] = D; pos[k * 3] = x; pos[k * 3 + 1] = groundH(x, z) + S.moundH(x, z) + D; pos[k * 3 + 2] = z; uv[k * 2] = x / 6.5; uv[k * 2 + 1] = z / 6.5;
+      var x = x0 + i * step, z = z0 + j * step, k = j * nx + i, y = groundH(x, z) + S.moundH(x, z);
+      snowSite(S, near, x, z, q); inB[k] = q.inB ? 1 : 0;
+      for (var m = 0; m < sets.length; m++) { sets[m][k * 3] = x; sets[m][k * 3 + 1] = y + snowDepth(q, SNOW_KEYS[m]); sets[m][k * 3 + 2] = z; }
+      uv[k * 2] = x / 6.5; uv[k * 2 + 1] = z / 6.5;
     }
     for (j = 0; j < nz - 1; j++) for (i = 0; i < nx - 1; i++) {
       var a = j * nx + i, b = a + 1, c = a + nx, d = c + 1;
-      if (dep[a] < -0.5 && dep[b] < -0.5 && dep[c] < -0.5 && dep[d] < -0.5) continue;
+      if (inB[a] && inB[b] && inB[c] && inB[d]) continue;
       idx.push(a, c, b, b, c, d);
     }
-    var g = new T.BufferGeometry();
-    g.setAttribute('position', new T.BufferAttribute(pos, 3)); g.setAttribute('uv', new T.BufferAttribute(uv, 2));
-    g.setIndex(idx); g.computeVertexNormals();
-    return g;
+    return morphGeo(T, sets, uv, idx);
   }
 
   /* ---------- post pass: ambient occlusion, filmic tone, a light grade ---------- */
@@ -828,22 +875,65 @@ var REAL = (function () {
     };
   }
 
+  /* ---------- falling snow and rain ---------- */
+  // Flakes are points and raindrops short lines, scattered through a box that travels with the camera. Each one
+  // moves at one of four speeds and wraps around the box, so the same few thousand fill the air wherever the
+  // camera goes. Sizes and speeds are real (ft, and ft a second). uOff is how far the fall has carried them, kept
+  // by the frame loop, so the wind can change without them jumping. Nothing is drawn under a roof (uRoofs: the
+  // roofs in plan; uRoofY: the height of the roof plane at z = 0 and its rise per ft of z).
+  var PRECIP_V = [
+    'uniform float uTime; uniform float uPx; uniform float uMin; uniform vec3 uBox; uniform vec3 uOff; uniform float uSize; uniform float uSway; uniform vec4 uRoofs[ 4 ]; uniform vec2 uRoofY;',
+    'attribute float aSeed; varying float vA;',
+    '#ifdef RAIN',
+    'attribute float aEnd; uniform vec3 uStreak;',
+    '#endif',
+    'void main() {',
+    '  vec3 p = position * uBox + uOff * ( 0.8 + 0.1 * floor( aSeed * 4.0 ) );',
+    '  p.xz += uSway * vec2( sin( uTime * ( 0.6 + aSeed ) + aSeed * 40.0 ), cos( uTime * ( 0.9 - 0.4 * aSeed ) + aSeed * 23.0 ) );',
+    '  p = mod( p - cameraPosition, uBox ) - 0.5 * uBox + cameraPosition;',
+    '  float far = length( p - cameraPosition ) / ( 0.5 * uBox.x ), dry = 0.0;',
+    '  for ( int i = 0; i < 4; i ++ ) { vec4 r = uRoofs[ i ]; if ( p.x > r.x && p.x < r.z && p.z > r.y && p.z < r.w && p.y < uRoofY.x + uRoofY.y * p.z ) dry = 1.0; }',
+    '  vA = 1.0 - smoothstep( 0.8, 1.0, far );',
+    '#ifdef RAIN',
+    '  p += uStreak * aEnd;',
+    '#endif',
+    '  vec4 mv = viewMatrix * vec4( p, 1.0 );',
+    '  gl_Position = dry > 0.5 ? vec4( 2.0, 2.0, 2.0, 1.0 ) : projectionMatrix * mv;',
+    '#ifndef RAIN',
+    // a flake smaller than uMin pixels is drawn that size, and fainter
+    '  float px = uSize * ( 0.6 + 0.8 * fract( aSeed * 7.3 ) ) * uPx / max( -mv.z, 0.05 );',
+    '  gl_PointSize = clamp( px, uMin, 36.0 ); vA *= clamp( px / uMin, 0.3, 1.0 );',
+    '#endif',
+    '}'].join('\n');
+  var PRECIP_F = [
+    'uniform vec3 uLight; uniform float uAlpha; varying float vA;',
+    'void main() {',
+    '#ifdef RAIN',
+    '  gl_FragColor = vec4( uLight, vA * uAlpha );',
+    '#else',
+    '  gl_FragColor = vec4( uLight, vA * uAlpha * smoothstep( 0.5, 0.2, length( gl_PointCoord - 0.5 ) ) );',
+    '#endif',
+    '  #include <tonemapping_fragment>',
+    '  #include <encodings_fragment>',
+    '}'].join('\n');
+
   /* ---------- the realistic view ---------- */
   // v: { renderer, scene, camera, sun, hemi, fog, MAT }. Everything it adds hangs off one group in the scene.
   function create(T, v) {
     var renderer = v.renderer, scene = v.scene, MAT = v.MAT, aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
     var coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
     var low = coarse || Math.min(screen.width, screen.height) < 600 || !renderer.capabilities.isWebGL2;
-    var X = drawTextures(T, aniso), time = { value: 0 }, sunDir = { value: new T.Vector3(0, 1, 0) }, snowOn = { value: 1 };
+    var X = drawTextures(T, aniso), time = { value: 0 }, sunDir = { value: new T.Vector3(0, 1, 0) }, snowOn = { value: 1 }, treeSnow = { value: 1 };
     var root = new T.Group(), roofG = new T.Group(); root.visible = false; roofG.visible = false; scene.add(root); scene.add(roofG);
     var self = { root: root, low: low }, season = null, TX = null, loading = false, farG = new T.Group(); root.add(farG); // the forest beyond the lot
 
     /* materials */
-    // cards whose aSnow attribute says how much snow they hold
+    // cards whose aSnow attribute says how much snow they hold; uSnow is the load, 1 for a settled midwinter tree,
+    // less under a thin cover and more while it is snowing
     function snowShader(m, key) {
-      return patch(m, key, { uSnow: snowOn },
+      return patch(m, key, { uSnow: treeSnow },
         [WORLD_V, WORLD_V2, ['#include <common>', '$\nattribute float aSnow;\nvarying float vSnowF;'], ['#include <begin_vertex>', '$\nvSnowF = aSnow;']],
-        [WORLD_F, ['#include <common>', '$\nuniform float uSnow;\nvarying float vSnowF;'], ['#include <map_fragment>', '$' + cover('vec2( ' + m.map.image.width + '.0, ' + m.map.image.height + '.0 )')], ['#include <color_fragment>', '$\n{ float sn = uSnow * smoothstep( 0.42, 0.78, vSnowF + ( rNoise( vRW.xz * 0.9 + vRW.y ) - 0.5 ) * 0.45 ); diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.84, 0.87, 0.92 ), sn ); }'], noFlip(T)]);
+        [WORLD_F, ['#include <common>', '$\nuniform float uSnow;\nvarying float vSnowF;'], ['#include <map_fragment>', '$' + cover('vec2( ' + m.map.image.width + '.0, ' + m.map.image.height + '.0 )')], ['#include <color_fragment>', '$\n{ float sn = min( uSnow * 3.0, 1.0 ) * smoothstep( 0.42, 0.78, vSnowF + ( rNoise( vRW.xz * 0.9 + vRW.y ) - 0.5 ) * 0.45 + ( uSnow - 1.0 ) * 0.3 ); diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.84, 0.87, 0.92 ), sn ); }'], noFlip(T)]);
     }
     var M = {};
     M.terrain = new T.MeshStandardMaterial({ color: 0xffffff, vertexColors: true, roughness: 1 });
@@ -879,7 +969,7 @@ var REAL = (function () {
       ['#include <normal_fragment_maps>', T.ShaderChunk.normal_fragment_maps.replace('texture2D( normalMap, vUv )', 'texture2D( normalMap, vUv * uTile )')]]);
 
     /* sky and the light it gives */
-    var SU = { uSun: { value: new T.Vector3(0, 1, 0) }, uZenith: { value: new T.Color() }, uHorizon: { value: new T.Color() }, uGlow: { value: new T.Color() }, uBelow: { value: new T.Color() }, uPk: { value: pk.tex } };
+    var SU = { uSun: { value: new T.Vector3(0, 1, 0) }, uZenith: { value: new T.Color() }, uHorizon: { value: new T.Color() }, uGlow: { value: new T.Color() }, uBelow: { value: new T.Color() }, uPk: { value: pk.tex }, uOvc: { value: new T.Color() }, uCover: { value: 0 } };
     var skyBg = skyMesh(T, SU, true, 1), envScene = new T.Scene(), skyEnv = skyMesh(T, SU, false, 1.35), pmrem = new T.PMREMGenerator(renderer), envRT = null, envDirty = true, envAt = 0;
     // Far things are drawn after near ones, so what the near ones hide is never shaded: the forest, then the peaks,
     // then the sky (which sits on the far plane) last of the opaque objects.
@@ -901,7 +991,7 @@ var REAL = (function () {
     function reflDirty() { if (refl) { refl.dirty = true; refl.at = performance.now(); } }
     function reflShow() { reflMats.forEach(function (m) { m.envMap = reflOn() ? refl.rt.texture : null; m.needsUpdate = true; }); glassLight(); }
     function captureRefl() {
-      var hide = [roofG].concat(model.grass, built0 && built0.groups || []), was = hide.map(function (o) { return o.visible; }), au = renderer.shadowMap.autoUpdate;
+      var hide = [roofG, precipG].concat(model.grass, built0 && built0.groups || []), was = hide.map(function (o) { return o.visible; }), au = renderer.shadowMap.autoUpdate;
       refl.dirty = false; // a capture that throws is not retried every frame
       try {
         hide.forEach(function (o) { o.visible = false; }); renderer.shadowMap.autoUpdate = false;
@@ -942,13 +1032,13 @@ var REAL = (function () {
     // the forest beyond the lot: one draw of baked impostors
     var imp = bakeImpostors(T, renderer, X, low ? 512 : 1024), impN = { value: imp.normal.texture };
     M.impostor = new T.MeshStandardMaterial({ map: imp.color.texture, alphaTest: 0.5, side: T.DoubleSide, roughness: 0.9 });
-    patch(M.impostor, 'impostor', { uNrm: impN, uSnow: snowOn, uTiles: { value: imp.tiles }, uForest: forestU, uForestS: forestS, uSunDir: sunDir },
+    patch(M.impostor, 'impostor', { uNrm: impN, uSnow: treeSnow, uTiles: { value: imp.tiles }, uForest: forestU, uForestS: forestS, uSunDir: sunDir },
       [WORLD_V, WORLD_V2, ['#include <common>', '$\nattribute vec2 aQ;\nattribute float aTile;\nuniform float uTiles;\nvarying vec2 vRot;'],
        ['#include <uv_vertex>', '$\nvUv.x = ( vUv.x + aTile ) / uTiles;'],
        ['#include <begin_vertex>', '$\n{ vec2 ir = normalize( vec2( instanceMatrix[ 0 ][ 0 ], -instanceMatrix[ 0 ][ 2 ] ) ); vRot = vec2( ir.x * aQ.x - ir.y * aQ.y, ir.y * aQ.x + ir.x * aQ.y ); }']],
       [WORLD_F, ['#include <common>', '$\nuniform sampler2D uNrm;\nuniform float uSnow;\nvarying vec2 vRot;'],
        ['#include <map_fragment>', '{ vec4 tex = texture2D( map, vUv ); diffuseColor *= vec4( tex.rgb * tex.rgb, tex.a ); }' + cover('vec2( ' + imp.color.width + '.0, ' + imp.color.height + '.0 )')],
-       ['#include <color_fragment>', '$\n{ float sn = uSnow * smoothstep( 0.32, 0.7, texture2D( uNrm, vUv ).a + ( rNoise( vRW.xz * 0.9 + vRW.y ) - 0.5 ) * 0.45 ); diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.84, 0.87, 0.92 ), sn ); }' +
+       ['#include <color_fragment>', '$\n{ float sn = min( uSnow * 3.0, 1.0 ) * smoothstep( 0.32, 0.7, texture2D( uNrm, vUv ).a + ( rNoise( vRW.xz * 0.9 + vRW.y ) - 0.5 ) * 0.45 + ( uSnow - 1.0 ) * 0.3 ); diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.84, 0.87, 0.92 ), sn ); }' +
         // inside a stand the lower crowns get little sky
         '\ndiffuseColor.rgb *= mix( 1.0, 0.58 + 0.42 * clamp( vUv.y * 1.4, 0.0, 1.0 ), fCover( vRW.xz ) );'],
        FOREST_F, SHADOW('( vUv.y * 55.0 )'), HAZE,
@@ -1087,8 +1177,68 @@ var REAL = (function () {
       place(kinds.aspen, aspens, [M.aspenBark, M.leaves, M.twigs], TREE_H.aspen, 7);
     }
 
+    /* weather: cloud cover, falling snow or rain, and snow building up on the ground */
+    // kind is clear, overcast or precip (snow in winter, rain in summer); rate is inches of snow an hour; lapse is
+    // how many times faster than life the snow builds up; depth is inches in the open. cover and fall follow the
+    // kind and rate over a second or two; fresh is new snow still on the branches.
+    var RATE_MAX = 3, W = { kind: 'clear', rate: 1, lapse: 360, depth: SNOW_IN.ref, cover: 0, fall: 0, fresh: 0, last: 0, told: SNOW_IN.ref };
+    var PN = low ? 8000 : 26000, precipShare = 1, precipG = new T.Group(), db = new T.Vector2(); precipG.visible = false; root.add(precipG);
+    var PU = { uTime: time, uPx: { value: 1000 }, uMin: { value: 2 }, uLight: { value: new T.Color(1, 1, 1) }, uRoofs: { value: [0, 1, 2, 3].map(function () { return new T.Vector4(1, 1, -1, -1); }) }, uRoofY: { value: new T.Vector2(0, 0) } };
+    function precipGeo(per) { // per: vertices each, 1 for a flake and 2 for a raindrop's line
+      var R = rng(91), pos = new Float32Array(PN * per * 3), seed = new Float32Array(PN * per), end = new Float32Array(PN * per);
+      for (var i = 0; i < PN; i++) { var x = R(), y = R(), z = R(), s = R(); for (var j = 0; j < per; j++) { var o = i * per + j; pos[o * 3] = x; pos[o * 3 + 1] = y; pos[o * 3 + 2] = z; seed[o] = s; end[o] = j; } }
+      var g = new T.BufferGeometry(); g.setAttribute('position', new T.BufferAttribute(pos, 3)); g.setAttribute('aSeed', new T.BufferAttribute(seed, 1));
+      if (per > 1) g.setAttribute('aEnd', new T.BufferAttribute(end, 1));
+      return g;
+    }
+    function precipLayer(geo, rain, box, alpha) {
+      var u = Object.assign({ uBox: { value: new T.Vector3(box, box, box) }, uOff: { value: new T.Vector3() }, uStreak: { value: new T.Vector3() }, uSize: { value: 0.03 }, uSway: { value: rain ? 0 : 0.4 }, uAlpha: { value: alpha } }, PU);
+      var m = new T.ShaderMaterial({ uniforms: u, vertexShader: PRECIP_V, fragmentShader: PRECIP_F, defines: rain ? { RAIN: 1 } : {}, transparent: true, depthWrite: false });
+      var o = rain ? new T.LineSegments(geo, m) : new T.Points(geo, m);
+      o.frustumCulled = false; o.userData.vel = new T.Vector3(); precipG.add(o); return o;
+    }
+    // a near box at true size and a wide one behind it, where a flake is a faint pixel
+    var flakeG = precipGeo(1), dropG = precipGeo(2);
+    var flakes = [precipLayer(flakeG, false, 44, 0.95), precipLayer(flakeG, false, 130, 0.9)], drops = [precipLayer(dropG, true, 36, 0.34), precipLayer(dropG, true, 130, 0.22)];
+    function loadTrees() { treeSnow.value = season === 'winter' ? 0.5 + 0.5 * sstep(SNOW_IN.min, SNOW_IN.ref, W.depth) + 0.6 * W.fresh : 0; }
+    function setDepth(inches) {
+      W.depth = clamp(inches, SNOW_IN.min, SNOW_IN.max);
+      var w = snowMix(W.depth);
+      [model.groundSnow, model.roofSnow].forEach(function (m) { if (m) { m.morphTargetInfluences[0] = w[1]; m.morphTargetInfluences[1] = w[2]; } });
+      loadTrees();
+    }
+    function ease(key, to, k) { if (W[key] === to) return false; W[key] += (to - W[key]) * k; if (Math.abs(to - W[key]) < 0.004) W[key] = to; return true; }
+    function stepWeather(dt, camera) {
+      var winter = season === 'winter', precip = W.kind === 'precip', k = 1 - Math.exp(-dt / 0.7);
+      var moved = ease('cover', W.kind === 'clear' ? 0 : 1, k); moved = ease('fall', precip ? W.rate / RATE_MAX : 0, k) || moved;
+      if (winter && precip) {
+        var add = W.rate * dt / 3600 * W.lapse; // inches
+        W.fresh = Math.min(1, W.fresh + add / 6); // six inches of new snow loads the branches fully
+        setDepth(W.depth + add);
+        var r = Math.round(W.depth);
+        if (r !== W.told) { W.told = r; if (v.onDepth) v.onDepth(r); if (r % 6 === 0) reflDirty(); }
+      } else if (W.fresh > 0) { W.fresh = Math.max(0, W.fresh - dt * W.lapse / 3600 / 12); loadTrees(); } // and they shed it over half a day
+      if (moved) relight();
+      var f = W.fall, on = enabled && plainShown && f > 0.004;
+      precipG.visible = on;
+      if (!on) return;
+      flakes.forEach(function (o) { o.visible = winter; }); drops.forEach(function (o) { o.visible = !winter; });
+      renderer.getDrawingBufferSize(db); PU.uPx.value = db.y / (2 * Math.tan(camera.fov * Math.PI / 360)); PU.uMin.value = 0.5 + 1.25 * renderer.getPixelRatio();
+      PU.uLight.value.copy(SU.uOvc.value).multiplyScalar(winter ? 1.7 : 1.5);
+      var n = Math.round(PN * precipShare * (0.12 + 0.88 * f));
+      flakeG.setDrawRange(0, n); dropG.setDrawRange(0, n * 2);
+      (winter ? flakes : drops).forEach(function (o) {
+        var u = o.material.uniforms, vel = o.userData.vel, wrap = u.uBox.value.x * 10, off = u.uOff.value;
+        // snow drifts down at about 3.5 ft a second and leans with the wind; rain falls at 27
+        if (winter) { vel.set(0.6 + 4.5 * f, -3.4, -0.3 - 1.6 * f); u.uSize.value = 0.028 + 0.02 * f; }
+        else { vel.set(2 + 5 * f, -27, -1 - 2 * f); u.uStreak.value.copy(vel).multiplyScalar(0.03); }
+        off.addScaledVector(vel, dt); // every speed is a tenth of a whole number, so ten boxes is a full turn for all of them
+        off.set(((off.x % wrap) + wrap) % wrap, ((off.y % wrap) + wrap) % wrap, ((off.z % wrap) + wrap) % wrap);
+      });
+    }
+
     /* model-dependent pieces: roof snow, ground snow, grass */
-    var model = { grass: [], groundSnow: null, roofSnow: null, mound: null };
+    var model = { grass: [], groundSnow: null, roofSnow: null, mound: null }, site = null, siteNear = [];
     function clearModel() {
       model.grass.forEach(function (m) { root.remove(m); m.geometry.dispose(); m.dispose(); });
       if (model.groundSnow) { root.remove(model.groundSnow); model.groundSnow.geometry.dispose(); }
@@ -1106,10 +1256,14 @@ var REAL = (function () {
       model.grass = grassField(T, S, treeList, M, low ? 11000 : 95000, time);
       model.grass.forEach(function (m) { root.add(m); });
       setGrass(grassShare);
-      model.groundSnow = new T.Mesh(groundSnowGeo(T, S, treeList, low ? 2 : 1), M.snow); model.groundSnow.receiveShadow = true; root.add(model.groundSnow);
+      site = S; siteNear = treeList.filter(function (t) { return t.x > SNOW_BOX.x0 - 10 && t.x < SNOW_BOX.x1 + 10 && t.z > SNOW_BOX.z0 - 10 && t.z < SNOW_BOX.z1 + 10; });
+      model.groundSnow = new T.Mesh(groundSnowGeo(T, S, siteNear, low ? 2 : 1), M.snow); model.groundSnow.receiveShadow = true; root.add(model.groundSnow);
       model.roofSnow = new T.Mesh(roofSnowGeo(T, R), M.snow); model.roofSnow.castShadow = true; model.roofSnow.receiveShadow = true; roofG.add(model.roofSnow);
       if (S.mound) { model.mound = new T.Mesh(moundGeo(T, S), M.terrain); model.mound.receiveShadow = true; root.add(model.mound); }
       if (R.o.found === 'crawl') hole.value.set(-15.33, -11.33, 15.33, 11.33); else hole.value.set(1, 1, -1, -1);
+      setDepth(W.depth);
+      PU.uRoofs.value.forEach(function (u, i) { var r = S.roof[i]; if (r) u.set(r.x0, r.z0, r.x1, r.z1); else u.set(1, 1, -1, -1); });
+      PU.uRoofY.value.set(R.G.roofTop(12) + 0.3, R.G.roofTop(13) - R.G.roofTop(12)); // plan Z = 12 is z = 0
     }
 
     /* the building's own materials, upgraded while the realistic view is on and put back after */
@@ -1195,6 +1349,8 @@ var REAL = (function () {
       setSeason(season, true);
     }
 
+    var terrainBase = new T.Color(), lastSun = null;
+    function relight() { if (lastSun) self.sun(lastSun[0], lastSun[1]); }
     function setSeason(s, force) {
       if (s === season && !force) return; season = s;
       var sum = s === 'summer';
@@ -1205,7 +1361,8 @@ var REAL = (function () {
         if (sum) M.terrain.color.setHex(0xc9c7a2); else M.terrain.color.setRGB(SNOW_RGB[0], SNOW_RGB[1], SNOW_RGB[2]); M.terrain.normalScale.set(sum ? 1 : 0.35, sum ? 1 : 0.35);
       } else { M.terrain.map = null; M.terrain.normalMap = null; M.terrain.roughnessMap = null; if (sum) M.terrain.color.setHex(0x56603a); else M.terrain.color.setRGB(SNOW_RGB[0], SNOW_RGB[1], SNOW_RGB[2]); }
       M.terrain.roughness = sum ? 1 : 0.8; spark.value = sum ? 0 : 1; vcol.value = sum ? 1 : 0;
-      M.terrain.needsUpdate = true;
+      M.terrain.needsUpdate = true; terrainBase.copy(M.terrain.color);
+      loadTrees(); relight();
       leafMeshes.forEach(function (m) { m.visible = sum; }); twigMeshes.forEach(function (m) { m.visible = !sum; });
       showSeason(); // ground snow, roof snow and grass follow the season
       envDirty = true; reflDirty();
@@ -1242,7 +1399,7 @@ var REAL = (function () {
       if (guard.median > 22 && guard.step < STEPS.length) STEPS[guard.step++](); else guard.on = false;
     }
     var STEPS = [
-      function () { setGrass(grassShare * 0.5); },
+      function () { setGrass(grassShare * 0.5); precipShare = 0.5; },
       function () { ratioCap = low ? 1 : 1.5; v.setPixelRatio(ratio()); },
       function () { if (P && usePost) { usePost = false; if (refl) { refl.off = true; reflShow(); } } else { setGrass(grassShare * 0.5); nearG.children.forEach(function (m) { m.castShadow = false; }); } }
     ];
@@ -1270,26 +1427,33 @@ var REAL = (function () {
     self.rebuild = function (R, built) { built0 = built; if (!enabled) { clearModel(); return; } buildModel(R); upgrade(built, true); reflDirty(); };
     self.season = function (s) { setSeason(s); };
     self.sun = function (s, up) {
+      lastSun = [s, up];
       daylight = up; glassLight();
       SU.uSun.value.copy(s.v); sunSky(SU, s.alt, up);
       sunDir.value.copy(s.v);
-      var sum = season === 'summer';
-      envGround.material.color.setRGB(sum ? 0.05 : 0.32, sum ? 0.06 : 0.34, sum ? 0.035 : 0.37).multiplyScalar(0.25 + 0.75 * up);
-      v.sun.intensity = s.alt > 0 ? 2.35 * Math.min(1, s.alt * 4) : 0;
+      var sum = season === 'summer', cov = W.cover, wet = sum ? W.fall : 0;
+      // overcast: a bright, even gray when it snows, darker the harder it rains. The sun all but goes.
+      var g = sum ? lerp3([0.44, 0.46, 0.5], [0.27, 0.29, 0.33], W.fall) : lerp3([0.44, 0.46, 0.49], [0.33, 0.35, 0.38], W.fall);
+      SU.uOvc.value.setRGB(g[0], g[1], g[2]).multiplyScalar(0.1 + 0.9 * up); SU.uCover.value = cov;
+      envGround.material.color.setRGB(sum ? 0.05 : 0.32, sum ? 0.06 : 0.34, sum ? 0.035 : 0.37).multiplyScalar((0.25 + 0.75 * up) * (1 - 0.4 * cov));
+      v.sun.intensity = (s.alt > 0 ? 2.35 * Math.min(1, s.alt * 4) : 0) * (1 - 0.95 * cov);
+      // rain darkens the ground and gives it a sheen
+      M.terrain.color.copy(terrainBase).multiplyScalar(1 - 0.3 * wet); M.terrain.roughness = sum ? 1 - 0.4 * wet : 0.8;
       v.sun.color.setRGB(1, 0.86 + 0.12 * up, 0.72 + 0.22 * up);
       v.hemi.intensity = 0.04;
       // distant ground fades into the horizon haze; below the horizon the sky shows that same haze
-      horizon.copy(SU.uHorizon.value).multiplyScalar(1.1); SU.uBelow.value.copy(horizon).multiplyScalar(0.8);
+      horizon.copy(SU.uHorizon.value).multiplyScalar(1.1).lerp(SU.uOvc.value, cov); SU.uBelow.value.copy(horizon).multiplyScalar(0.8).lerp(SU.uOvc.value, cov);
       v.scene.background = null; v.fog.color.copy(horizon);
       envDirty = true; reflDirty();
     };
     // visibility: s is the viewer state in effect, e the explode amount. The last call is kept so a season
     // change, which the viewer makes without calling apply(), can swap snow and grass straight away.
-    var shown = null;
+    var shown = null, plainShown = true;
     function showSeason() { if (shown) self.apply(shown[0], shown[1], shown[2]); }
     self.apply = function (s, e, cutOn) {
       shown = [s, e, cutOn];
       var winter = season === 'winter', plain = e === 0 && !cutOn;
+      plainShown = plain && !s.elev;
       if (model.groundSnow) model.groundSnow.visible = winter && plain;
       if (model.roofSnow) roofG.visible = enabled && winter && s.snow && s.roof && plain && s.layers.roofing;
       model.grass.forEach(function (m) { m.visible = !winter && plain; });
@@ -1298,7 +1462,10 @@ var REAL = (function () {
     self.frame = function (now, camera) {
       time.value = now / 1000;
       watch(now);
-      v.fog.near = 700; v.fog.far = 11000;
+      var dt = W.last ? clamp((now - W.last) / 1000, 0, 0.25) : 0; W.last = now; // time stands still while the viewer is off screen
+      stepWeather(dt, camera);
+      // falling snow and rain close the view in: half a mile in light snow, a few hundred yards in the heaviest
+      v.fog.near = 700 * (1 - Math.min(1, W.fall * 5)); v.fog.far = 11000 / (1 + (season === 'winter' ? 6 : 2.5) * Math.pow(W.fall, 0.8));
       if (envDirty && now - envAt > 150) makeEnv();
       if (refl && !refl.off && refl.dirty && now - refl.at > 350) captureRefl();
     };
@@ -1306,7 +1473,28 @@ var REAL = (function () {
       if (usePost) P.render(scene, camera, W, H, exposure); else renderer.render(scene, camera);
     };
     self.trees = function () { return treeList; };
-    self.debug = function () { return { M: M, SU: SU, imp: imp, refl: refl, forestMap: forestMap, sky: skyBg, envGround: envGround, peaks: peaks, model: model, X: X, guard: guard, ratioCap: ratioCap, usePost: usePost, grassShare: grassShare }; };
+    // o: the viewer's state (wx, rate, lapse)
+    self.weather = function (o) {
+      // the frame-rate guard has usually finished by the time snow or rain starts, so it watches again
+      if (o.wx === 'precip' && W.kind !== 'precip' && enabled && guard.ready && !guard.on && guard.step < STEPS.length) { guard.on = true; guard.dts = []; guard.skip = 30; }
+      W.kind = o.wx; W.rate = clamp(o.rate, 0, RATE_MAX); W.lapse = o.lapse;
+    };
+    self.depth = function (inches) { setDepth(inches); W.told = Math.round(W.depth); reflDirty(); };
+    // The surface to stand on at x, z (snow, gravel or grass), and whether a building, a post or a trunk is in the
+    // way. The walk view moves over this.
+    var Q = {}, AROUND = [[0, 0], [0.9, 0], [-0.9, 0], [0, 0.9], [0, -0.9]];
+    self.ground = function (x, z) {
+      var y = groundH(x, z), blocked = false;
+      if (site) {
+        y += site.moundH(x, z);
+        blocked = AROUND.some(function (o) { return site.blocked(x + o[0], z + o[1]) & 1; }) || treeList.some(function (t) { return Math.abs(x - t.x) < 1 && Math.abs(z - t.z) < 1; });
+        if (season === 'winter') { var w = snowMix(W.depth); snowSite(site, siteNear, x, z, Q); y += Math.max(0.05, w[0] * snowDepth(Q, SNOW_KEYS[0]) + w[1] * snowDepth(Q, SNOW_KEYS[1]) + w[2] * snowDepth(Q, SNOW_KEYS[2])); }
+        else y += 0.05;
+      }
+      return { y: y, blocked: blocked };
+    };
+    self.bounds = { x0: SNOW_BOX.x0 + 10, x1: SNOW_BOX.x1 - 10, z0: SNOW_BOX.z0 + 10, z1: SNOW_BOX.z1 - 10 };
+    self.debug = function () { return { M: M, SU: SU, imp: imp, refl: refl, forestMap: forestMap, sky: skyBg, envGround: envGround, peaks: peaks, model: model, X: X, guard: guard, ratioCap: ratioCap, usePost: usePost, grassShare: grassShare, W: W, precip: precipG, flakes: flakes, drops: drops, precipShare: precipShare, treeSnow: treeSnow.value }; };
     return self;
   }
 

@@ -56,12 +56,41 @@ var APP = (function () {
     if (!A.viewer) return;
     var st = A.viewer.state;
     document.querySelectorAll('[data-toggle]').forEach(function (b) { b.setAttribute('aria-pressed', String(!!st[b.getAttribute('data-toggle')])); });
+    syncWeather();
+  }
+
+  // The weather card shows with the realistic view. Winter offers snow and its depth; summer offers rain.
+  function syncWeather() {
+    var st = A.viewer.state, winter = st.season === 'winter', precip = st.wx === 'precip';
+    $('wxcard').hidden = !st.real;
+    document.querySelectorAll('[data-wx]').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.wx === st.wx)); });
+    $('wx-precip').textContent = winter ? 'Snowing' : 'Rain'; $('rate-l').textContent = winter ? 'Snowfall' : 'Rain';
+    $('rate').disabled = !precip; $('rate').value = st.rate;
+    $('rate-out').textContent = !precip ? 'None' : winter ? st.rate + ' in/hr' : st.rate < 1 ? 'Light' : st.rate < 2 ? 'Steady' : 'Heavy';
+    $('depth').disabled = !winter; $('depth').value = st.depth; $('depth-out').textContent = winter ? st.depth + ' in' : 'None';
+    document.querySelectorAll('[data-lapse]').forEach(function (b) { b.disabled = !(winter && precip); b.setAttribute('aria-pressed', String(+b.dataset.lapse === st.lapse)); });
+  }
+  function setWeather(wx) {
+    var st = A.viewer.state; A.viewer.setWeather(wx);
+    if (wx === 'precip' && st.season === 'winter' && !st.snow) A.viewer.set('snow', true); // the roof carries what falls on it
+    syncToggles();
+  }
+  // walking: the Walk chip is pressed, the thumb pad shows on touch screens, and the hint says how to move
+  var HINT = '';
+  function walkState(on) {
+    var hint = $('viewhint'); HINT = HINT || hint.textContent;
+    document.querySelector('[data-walk]').setAttribute('aria-pressed', String(on));
+    document.querySelectorAll('[data-view]').forEach(function (x) { x.setAttribute('aria-pressed', String(!on && x.dataset.view === 'se')); });
+    $('walkpad').hidden = !on;
+    hint.textContent = !on ? HINT : window.matchMedia('(pointer: coarse)').matches ? 'Drag to look around. Push the pad to walk. Tap Walk again to leave.'
+      : 'W, A, S, D or the arrow keys to walk, Shift to run. Drag to look around. Esc to leave.';
   }
 
   function setSeason(v) {
     var st = A.viewer.state; st.season = v;
     document.querySelectorAll('[data-season]').forEach(function (x) { x.setAttribute('aria-pressed', String(x.dataset.season === v)); });
     if (v === 'summer' && st.snow) A.viewer.set('snow', false); // no roof snow in June
+    if (v === 'winter' && st.wx === 'precip' && !st.snow) A.viewer.set('snow', true);
     sunText(); syncToggles();
   }
 
@@ -191,6 +220,9 @@ var APP = (function () {
       A.viewer.set(d.toggle, !A.viewer.state[d.toggle]); syncToggles();
     }
     else if (d.season && A.viewer) setSeason(d.season);
+    else if (d.wx && A.viewer) setWeather(d.wx);
+    else if (d.lapse && A.viewer) { A.viewer.setWeather(A.viewer.state.wx, null, +d.lapse); syncWeather(); }
+    else if (d.walk !== undefined && A.viewer) A.viewer.walk(!A.viewer.walking());
     else if (d.room && A.viewer) pickRoom(d.room);
     else if (d.set && A.viewer) applySet(d.set);
     else if (d.iso && A.viewer) {
@@ -214,7 +246,10 @@ var APP = (function () {
     else if (d.sheet && window.DWGUI) { DWGUI.open(d.sheet); $('drawings').scrollIntoView(); }
     else if (d.findline && window.COST) COST.find(d.findline);
   });
-  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && A.viewer && A.viewer.flying()) A.viewer.stopFlyby(); });
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape' || !A.viewer) return;
+    if (A.viewer.flying()) A.viewer.stopFlyby(); else if (A.viewer.walking()) A.viewer.walk(false);
+  });
   document.addEventListener('change', function (e) {
     var t = e.target;
     if (t.dataset && t.dataset.layer && A.viewer) { var m = {}; m[t.dataset.layer] = t.checked; isoPrev = null; A.viewer.setLayers(m); renderLayers(); document.querySelectorAll('[data-set]').forEach(function (b) { b.setAttribute('aria-pressed', 'false'); }); }
@@ -229,13 +264,29 @@ var APP = (function () {
         onPart: function (p) { showPart(p); document.querySelectorAll('[data-room]').forEach(function (x) { x.setAttribute('aria-pressed', 'false'); }); },
         onRoom: function (id) { pickRoom(id); },
         onState: syncToggles,
-        onFlyby: flybyState
+        onFlyby: flybyState,
+        onWalk: walkState,
+        onDepth: function (d) { $('depth').value = d; $('depth-out').textContent = d + ' in'; } // snow building up moves the slider
       });
       $('flyby').hidden = false;
       syncToggles(); sunText(); renderLayers();
       $('hour').addEventListener('input', function () { A.viewer.state.hour = parseFloat(this.value); sunText(); });
       $('explode').addEventListener('input', function () { A.viewer.setExplode(this.value / 100); $('explode-out').textContent = this.value + '%'; });
       $('cutpos').addEventListener('input', function () { A.viewer.setCut(A.viewer.state.cut, parseFloat(this.value)); });
+      $('rate').addEventListener('input', function () { A.viewer.setWeather(A.viewer.state.wx, parseFloat(this.value)); syncWeather(); });
+      $('depth').addEventListener('input', function () {
+        A.viewer.setDepth(parseFloat(this.value));
+        if (!A.viewer.state.snow) A.viewer.set('snow', true); // deep snow around a bare roof would look wrong
+        syncToggles();
+      });
+      var padEl = $('walkpad'), knob = padEl.firstElementChild;
+      function padMove(e) {
+        var r = padEl.getBoundingClientRect(), x = (e.clientX - r.left) / r.width * 2 - 1, y = (e.clientY - r.top) / r.height * 2 - 1, l = Math.max(1, Math.hypot(x, y));
+        x /= l; y /= l; knob.style.transform = 'translate(' + x * 30 + 'px,' + y * 30 + 'px)'; A.viewer.walkPad(x, -y);
+      }
+      padEl.addEventListener('pointerdown', function (e) { padEl.setPointerCapture(e.pointerId); padMove(e); e.preventDefault(); });
+      padEl.addEventListener('pointermove', function (e) { if (padEl.hasPointerCapture(e.pointerId)) padMove(e); });
+      ['pointerup', 'pointercancel'].forEach(function (n) { padEl.addEventListener(n, function () { knob.style.transform = ''; A.viewer.walkPad(0, 0); }); });
     } catch (err) {
       console.error('viewer failed', err && err.stack || err); $('glnote').hidden = false;
     }

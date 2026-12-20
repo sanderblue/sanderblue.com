@@ -71,6 +71,12 @@ header { display: flex; flex-direction: column; gap: 14px; }
 .slider { display: grid; grid-template-columns: auto minmax(0, 1fr) 3.2em; align-items: center; gap: 10px; font-size: 14px; }
 .slider input, .cutrow input { accent-color: var(--ember); width: 100%; }
 .slider output { font: 500 12px var(--f-mono); color: var(--ink2); text-align: right; }
+.slider.wide { grid-template-columns: 6.4em minmax(0, 1fr) 5.2em; }
+/* the walk view's thumb pad, on touch screens */
+#walkpad { position: absolute; left: 14px; bottom: 150px; width: 104px; height: 104px; border-radius: 50%; background: var(--glass); border: 1px solid var(--line); touch-action: none; display: grid; place-items: center; }
+#walkpad i { width: 44px; height: 44px; border-radius: 50%; background: var(--ink); opacity: 0.7; pointer-events: none; }
+#walkpad[hidden] { display: none; }
+@media (pointer: fine) { #walkpad { display: none; } }
 .cutrow { display: flex; flex-direction: column; gap: 6px; }
 .mini { font: 500 11px var(--f-mono); letter-spacing: 0.1em; text-transform: uppercase; color: var(--ink2); }
 .layers { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }

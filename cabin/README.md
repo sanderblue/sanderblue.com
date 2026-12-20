@@ -11,7 +11,7 @@ The page ships as a single self-contained file, `public/mountain-house/index.htm
 | `npm run cabin:build` | Assembles `src/` into `public/mountain-house/index.html` and copies `src/assets/` to `public/mountain-house/assets/`. |
 | `npm run cabin:build -- --check` | Exits 1 if the committed page or assets don't match `src/`. |
 | `npm run cabin:check` | Runs the engine in Node with the default choices and prints the total, parts count and design checks. Exits 1 on a failed check or a parts-list problem. `-- --lean` runs the "Lean build" preset; `-- --set heat=propane --set loft=true` changes single choices. |
-| `npm run cabin:test` | Runs the built page in headless Chrome and checks the 3D viewer's Realistic view: the page opens in it, and in the plain view with `?plain`; turning it on and off (also with a season change, design changes, see-through or a selected part on the way) leaves the plain view's renders identical; the season buttons swap snow and grass; textures load once; no shader or console errors through the viewer controls; the frame-rate guard waits for the textures and steps down in order on desktop and phones. About 40 seconds. Needs Google Chrome (or `CHROME_PATH`) and a built page. |
+| `npm run cabin:test` | Runs the built page in headless Chrome and checks the 3D viewer's Realistic view: the page opens in it, and in the plain view with `?plain`; turning it on and off (also with a season change, design changes, see-through, a selected part, or snow depth, snowfall and a walk on the way) leaves the plain view's renders identical; the season buttons swap snow and grass; the snow depth moves the ground, roof and walk height together; snow builds up at the rate it falls; the weather sets the sky, sun and falling snow or rain; the walk view stands at eye height and stops at walls; textures load once; no shader or console errors through the viewer controls; the frame-rate guard waits for the textures and steps down in order on desktop and phones. About a minute. Needs Google Chrome (or `CHROME_PATH`) and a built page. |
 | `npm run cabin:pdf` | Prints every sheet (default choices) to `public/mountain-house/rime-cabin-drawings.pdf` with the installed Google Chrome. `-- --out <file>` writes elsewhere. Set `CHROME_PATH` if Chrome isn't in `/Applications`. Needs network access for the Google Fonts. |
 
 ## Making a change
@@ -31,9 +31,9 @@ src/model.json       the data model, exposed to the page as MODEL
 src/vendor/          three.js r147 (MIT) and its OrbitControls, as they were in the page
 src/engine/          ENG: geometry, parts, structure, pricing, checks, schedule (no DOM; also runs in Node)
 src/scene.js         SCN: engine parts to three.js meshes
-src/real.js          REAL: the Realistic view (sky light, textures, terrain, trees, grass, snow, post pass)
+src/real.js          REAL: the Realistic view (sky light, textures, terrain, trees, grass, snow, weather, post pass)
 src/assets/          files the page loads at run time: the Realistic view's textures
-src/viewer.js        startViewer(): renderer, camera views, sun, layers, section cut
+src/viewer.js        startViewer(): renderer, camera views, walk view, sun, layers, section cut
 src/plan.js          PLAN: the page's floor plan
 src/drawings/        DWG: the drawing set, one SVG per sheet
 src/page/            APP, COST, BUILD, DWGUI: the page UI
@@ -54,11 +54,21 @@ The 3D model opens in the Realistic view, `src/real.js`. The Realistic chip turn
 - Engelmann spruce, lodgepole pine and aspen where the plain view's trees stand. Beyond the lot and up the lower slopes, the forest is baked impostors: each kind of tree is drawn once into an atlas (colors, and normals with how much snow it holds), and every far tree is two crossed quads lit with those normals, in one draw. On the slopes they grow in clumps with open snow between. A forest map drawn from the trees' own positions shades the ground under them and casts their shadows, so they stand on the ground rather than over it.
 - Summer grass and wildflowers.
 - Winter snow: a rounded roof blanket that curls over the north eave, drifts, tree wells, and plowed gravel with windrows.
+- Weather, from the Weather card beside the model (see below).
 - A post pass for ambient occlusion and filmic tone.
+
+### Snow depth, weather and walking
+
+The Weather card shows while the Realistic view is on.
+
+- **On the ground** sets the snow depth in the open, 2 to 72 in (16 in when the page opens). The ground and the roof blanket are each built at 2, 16 and 72 in and blended between those shapes in the vertex shader (three.js morph targets, positions and normals), so the depth can change every frame and the shadows follow (the shadow pass blends the same shapes). `snowSite()` and `snowDepth()` in `real.js` give the depth at a point. At 16 in they give the site as it was first shaped; under more snow the drifts, plow banks and pile get wider as well as taller. The trees carry less snow under a thin cover.
+- **Clear, Overcast, Snowing** (Rain in summer). Overcast swaps the sky for an even gray and takes away nearly all the direct sun. Snow and rain are a few thousand points or short lines in a box that travels with the camera, at real sizes and speeds (a flake about a third of an inch falling 3.4 ft a second, rain at 27), and the view closes in to a few hundred yards in the heaviest snow. Nothing falls under a roof. Rain darkens the ground.
+- **Snowfall** is the rate, 0.25 to 3 in an hour. While it snows in winter the depth goes up at that rate, times the chosen speed: real time, an hour a minute, or an hour in 10 seconds (the default, since an inch an hour is too slow to see). New snow loads the branches, six inches for a full load, and they shed it over half a day. Turning snowfall on also turns on the Snow chip, which shows the roof blanket. The plowed gravel stays plowed, the time of day does not move, and snow does not melt.
+- **Walk** (with the camera views) puts the camera 5.5 ft above the snow, gravel or grass, at a 62 degree field of view. W, A, S, D or the arrow keys walk at 4.6 ft a second and Shift runs; a drag looks around; touch screens get a thumb pad. `REAL.ground(x, z)` gives the height and whether a building, post or trunk is in the way, from the same depth function as the mesh. Walking stops at the edge of the lot's own trees, since the forest beyond is flat pictures. Esc, the Walk chip or any view chip leaves.
 
 Phones and other touch screens get a lighter version aimed at 60 fps on an iPhone 13 Pro. It drops the post pass, draws at 1.5 times the screen's pixels instead of 2, and uses smaller tree pictures, fewer distant trees and a coarser peak mesh, half the grass, a smaller shadow map and no reflection cube. That comes to about 0.6 million triangles a frame in summer, against 1.75 million before the trim.
 
-On any device, a frame-rate guard watches the first seconds after the view turns on, starting once the textures are in (or after 6 seconds if they never arrive), so the page loading around it doesn't count against the device. If frames come slower than about 45 fps, it steps down in this order: half the grass, a lower pixel ratio, then no post pass on desktop, or a quarter of the grass and no tree shadows on phones. A browser that caps animation at 30 fps to save power also gets these steps.
+On any device, a frame-rate guard watches the first seconds after the view turns on, starting once the textures are in (or after 6 seconds if they never arrive), so the page loading around it doesn't count against the device. If frames come slower than about 45 fps, it steps down in this order: half the grass and half the falling snow or rain, a lower pixel ratio, then no post pass on desktop, or a quarter of the grass and no tree shadows on phones. A browser that caps animation at 30 fps to save power also gets these steps.
 
 The textures load from `assets/textures/` beside the page, about 2 MB, when the page opens (or when the view is first turned on, after `?plain`). Until they arrive, or if they can't load (a `file://` page), the same surfaces show in plain colors.
 

@@ -21,7 +21,10 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
   var fog = new T.Fog(0xbcd8ec, 260, 1000); scene.fog = fog;
 
   var layerIds = R0.M.catalog.layers.map(function (l) { return l[0]; });
-  var st = { roof: true, snow: false, see: false, dims: false, season: 'winter', hour: 12, explode: 0, cut: null, cutPos: 0, sel: null, room: null, hover: null, elev: false, real: false, layers: {} };
+  var st = { roof: true, snow: false, see: false, dims: false, season: 'winter', hour: 12, explode: 0, cut: null, cutPos: 0, sel: null, room: null, hover: null, elev: false, real: false, layers: {},
+    // weather, in the realistic view: wx is clear, overcast or precip (snow in winter, rain in summer); rate is inches
+    // of snow an hour; depth is inches on the ground; lapse is how many times faster than life it builds up
+    wx: 'clear', rate: 1, depth: 16, lapse: 360 };
   ['found', 'floor', 'wallf', 'roof', 'sheath', 'insul', 'plumb', 'elec'].forEach(function (k) { st.layers[k] = false; });
   layerIds.forEach(function (k) { if (st.layers[k] === undefined) st.layers[k] = true; });
   // the starting layers are the finished cabin; a flyby shows that look whatever the viewer is set to
@@ -119,17 +122,21 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
   function setReal(on) {
     on = !!on;
     if (on && !real) {
-      try { real = REAL.create(T, { renderer: renderer, scene: scene, camera: camera, sun: sun, hemi: hemi, fog: fog, MAT: MAT, setPixelRatio: setPixelRatio, refresh: function () { apply(true); } }); }
+      try { real = REAL.create(T, { renderer: renderer, scene: scene, camera: camera, sun: sun, hemi: hemi, fog: fog, MAT: MAT, setPixelRatio: setPixelRatio, refresh: function () { apply(true); },
+        onDepth: function (d) { st.depth = d; if (cb.onDepth) cb.onDepth(d); } }); }
       catch (err) { console.error('realistic view failed', err && err.stack || err); real = null; return false; }
     }
     if (!real) return false;
     endFly(); // the flight path was planned around the other view's trees
+    var walked = !on && !!walk; endWalk(true); // walking is over the realistic view's ground
     st.real = on;
     real.enable(on, R, land, built);
+    real.weather(st); real.depth(st.depth);
     seasonDone = null; // SCN.season sets the site colors again over whatever was restored
     real.season(st.season);
     trees = on ? real.trees() : plainTrees;
     updateSun(); apply();
+    if (walked) setView('se');
     return true;
   }
   function draw() {
@@ -218,7 +225,7 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
   }
   function setView(name, instant) {
     var v0 = views[name]; if (!v0) return;
-    endFly();
+    endFly(); endWalk();
     var v = viewPose(name);
     tween = { t0: performance.now(), dur: instant ? 1 : 750, fp: camera.position.clone(), ft: controls.target.clone(), ffov: camera.fov, v: v };
     st.elev = !!v0.elev;
@@ -326,7 +333,7 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
   }
   function startFly() {
     if (fly) return;
-    tween = null;
+    endWalk(); tween = null;
     if (st.sel || st.room) { st.sel = null; st.room = null; if (cb.onPart) cb.onPart(null); }
     fly = { t: 0, last: performance.now(), from: { p: camera.position.clone(), t: controls.target.clone(), fov: camera.fov } };
     apply(); // the flyby look puts taken-apart pieces back in place before the buildings are measured
@@ -354,6 +361,72 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
   }
   controls.addEventListener('start', function () { endFly(); }); // a drag, pinch or scroll takes the controls back
 
+  // Walk: first person, at eye height on whatever the realistic view has on the ground, at a walking pace.
+  // W A S D or the arrow keys move (Shift runs), a drag looks around, and on a touch screen the page's pad moves.
+  // Buildings, posts and trunks stop you, and so does the edge of the lot's own trees.
+  var WALK = { eye: 5.5, fov: 62, pace: 4.6, run: 13 }, walk = null, keys = {}, pad = [0, 0], look = null;
+  function startWalk() {
+    if (walk) return true;
+    if (!st.real && !setReal(true)) return false;
+    endFly(); tween = null;
+    // set down where the camera was looking from, 38 to 75 ft out, facing the cabin (from a view inside or
+    // straight above, where the Outside view looks from)
+    var from = Math.hypot(camera.position.x, camera.position.z) > 20 ? camera.position.toArray() : viewPose('se').p;
+    var a = Math.atan2(from[2], from[0]), r = Math.max(38, Math.min(75, Math.hypot(from[0], from[2]))), x, z;
+    for (var i = 0; i < 30; i++, r += 3) { x = Math.cos(a) * r; z = Math.sin(a) * r; if (!real.ground(x, z).blocked) break; }
+    walk = { x: x, z: z, y: null, yaw: Math.atan2(x, z), pitch: 0.05, last: performance.now() };
+    keys = {}; pad = [0, 0]; look = null;
+    controls.enabled = false; camera.fov = WALK.fov; camera.updateProjectionMatrix();
+    st.elev = false; st.roof = true;
+    if (st.sel || st.room) { st.sel = null; st.room = null; if (cb.onPart) cb.onPart(null); }
+    apply(); if (cb.onState) cb.onState(); if (cb.onWalk) cb.onWalk(true);
+    return true;
+  }
+  // quiet: the caller moves the camera itself; otherwise the orbit picks up looking where you were looking
+  function endWalk(quiet) {
+    if (!walk) return;
+    walk = null; look = null; keys = {};
+    controls.enabled = true;
+    if (!quiet) controls.target.copy(camera.getWorldDirection(tmpW).multiplyScalar(30).add(camera.position));
+    if (cb.onWalk) cb.onWalk(false);
+  }
+  var tmpW = new T.Vector3();
+  function stepWalk(now) {
+    var dt = Math.max(0, Math.min(0.1, (now - walk.last) / 1000)); walk.last = now;
+    var f = (keys.f ? 1 : 0) - (keys.b ? 1 : 0) + pad[1], sd = (keys.r ? 1 : 0) - (keys.l ? 1 : 0) + pad[0], len = Math.hypot(f, sd);
+    if (len > 0) {
+      if (len > 1) { f /= len; sd /= len; }
+      var d = (keys.run ? WALK.run : WALK.pace) * dt, sy = Math.sin(walk.yaw), cy = Math.cos(walk.yaw), B = real.bounds;
+      var nx = Math.max(B.x0, Math.min(B.x1, walk.x + (-sy * f + cy * sd) * d)), nz = Math.max(B.z0, Math.min(B.z1, walk.z + (-cy * f - sy * sd) * d));
+      // one axis at a time, so you slide along a wall rather than stick to it
+      if (!real.ground(nx, walk.z).blocked) walk.x = nx;
+      if (!real.ground(walk.x, nz).blocked) walk.z = nz;
+    }
+    // the eyes follow the ground a little behind the feet, so a bank or a drift is a climb and not a jump
+    var y = real.ground(walk.x, walk.z).y + WALK.eye;
+    walk.y = walk.y === null ? y : walk.y + (y - walk.y) * (1 - Math.exp(-dt * 9));
+    camera.position.set(walk.x, walk.y, walk.z); camera.rotation.set(walk.pitch, walk.yaw, 0, 'YXZ');
+  }
+  var KEYS = { KeyW: 'f', ArrowUp: 'f', KeyS: 'b', ArrowDown: 'b', KeyA: 'l', ArrowLeft: 'l', KeyD: 'r', ArrowRight: 'r', ShiftLeft: 'run', ShiftRight: 'run' };
+  document.addEventListener('keydown', function (e) {
+    var k = KEYS[e.code], t = e.target;
+    if (!walk || !running || !k || e.metaKey || e.ctrlKey || e.altKey) return; // not while the viewer is scrolled off screen
+    // typing, and arrow keys on a slider, stay with the control
+    if (t && t.matches && (t.matches('textarea, select, input:not([type=range])') || (t.matches('input') && /^Arrow/.test(e.code)))) return;
+    keys[k] = true; if (k !== 'run') e.preventDefault();
+  });
+  document.addEventListener('keyup', function (e) { var k = KEYS[e.code]; if (k) keys[k] = false; });
+  window.addEventListener('blur', function () { keys = {}; });
+  canvas.addEventListener('pointerdown', function (e) { if (!walk) return; look = { id: e.pointerId, x: e.clientX, y: e.clientY }; try { canvas.setPointerCapture(e.pointerId); } catch (err) {} });
+  canvas.addEventListener('pointermove', function (e) {
+    if (!walk || !look || e.pointerId !== look.id) return;
+    // the scene follows the drag, as it does when orbiting
+    var k = camera.fov * Math.PI / 180 / H;
+    walk.yaw += (e.clientX - look.x) * k; walk.pitch = Math.max(-1.45, Math.min(1.45, walk.pitch + (e.clientY - look.y) * k));
+    look.x = e.clientX; look.y = e.clientY;
+  });
+  ['pointerup', 'pointercancel'].forEach(function (n) { canvas.addEventListener(n, function (e) { if (look && e.pointerId === look.id) look = null; }); });
+
   var ray = new T.Raycaster(), mouse = new T.Vector2();
   function visibleChain(o) { while (o) { if (!o.visible) return false; o = o.parent; } return true; }
   function pick(e) {
@@ -373,7 +446,7 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
     return null;
   }
   canvas.addEventListener('pointermove', function (e) {
-    if (e.buttons) return;
+    if (e.buttons || walk) return;
     var h = pick(e), room = h && h.room ? h.room : null;
     canvas.style.cursor = h ? 'pointer' : '';
     if (room !== st.hover) { st.hover = room; apply(); }
@@ -381,7 +454,7 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
   var down = null;
   canvas.addEventListener('pointerdown', function (e) { down = [e.clientX, e.clientY]; });
   canvas.addEventListener('pointerup', function (e) {
-    if (!down || Math.abs(e.clientX - down[0]) + Math.abs(e.clientY - down[1]) > 5) return;
+    if (walk || !down || Math.abs(e.clientX - down[0]) + Math.abs(e.clientY - down[1]) > 5) return;
     var h = pick(e);
     if (h && h.room) { st.room = h.room; st.sel = null; apply(); if (cb.onRoom) cb.onRoom(h.room); }
     else if (h && h.part) { st.sel = h.part.it; st.room = null; apply(); if (cb.onPart) cb.onPart(h.part); }
@@ -394,6 +467,7 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
     requestAnimationFrame(frame);
     if (!running) return;
     if (fly) stepFly(now);
+    else if (walk) stepWalk(now);
     else if (tween) {
       var k = Math.min(1, (now - tween.t0) / tween.dur), e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2, v = tween.v;
       camera.position.set(tween.fp.x + (v.p[0] - tween.fp.x) * e, tween.fp.y + (v.p[1] - tween.fp.y) * e, tween.fp.z + (v.p[2] - tween.fp.z) * e);
@@ -401,12 +475,12 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
       camera.fov = tween.ffov + (v.fov - tween.ffov) * e; camera.updateProjectionMatrix();
       if (k >= 1) tween = null;
     }
-    controls.update();
+    if (!walk) controls.update(); // it would turn the camera back to its orbit
     if (st.real) real.frame(now, camera);
     else { var dist = camera.position.length(); fog.near = Math.max(260, dist + 40); fog.far = fog.near + 900; }
     draw();
     var cp = camera.position, inside = Math.abs(cp.x) < 16.5 && Math.abs(cp.z) < 12.5 && cp.y < 20;
-    var hideAll = !!fly || !st.dims || inside || st.explode > 0 || !!st.cut;
+    var hideAll = !!fly || !!walk || !st.dims || inside || st.explode > 0 || !!st.cut;
     labels.forEach(function (l) {
       tmp.copy(l.v).project(camera);
       if (!l.w) l.w = l.el.offsetWidth || 80;
@@ -425,11 +499,11 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
     debug: function () { return { built: built, scene: scene, camera: camera, fly: fly, trees: land.trees, real: real, renderer: renderer }; },
     setLayers: function (map) { endFly(); for (var k in map) st.layers[k] = map[k]; apply(); },
     setExplode: function (v) {
-      endFly();
+      endFly(); if (v > 0 && walk) { endWalk(true); setView('se'); }
       var was = st.explode; st.explode = v; apply();
       if (was === 0 && v > 0 && camera.position.length() < 90) setView('exploded');
     },
-    setCut: function (axis, pos) { endFly(); setCut(axis, pos); },
+    setCut: function (axis, pos) { endFly(); if (axis && walk) { endWalk(true); setView('se'); } setCut(axis, pos); },
     setSun: function (season, hour) { st.season = season; st.hour = hour; return updateSun(); },
     setModel: function (r) { endFly(); R = r; build(); },
     select: function (it) { endFly(); st.sel = it; apply(); },
@@ -437,6 +511,12 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
     flyby: startFly,
     stopFlyby: function () { endFly(); },
     flying: function () { return !!fly; },
+    // walk(true) returns false when the realistic view cannot be shown; walk(false) goes back to the Outside view
+    walk: function (on) { if (on) return startWalk(); if (walk) setView('se'); return true; },
+    walking: function () { return !!walk; },
+    walkPad: function (x, y) { pad = [x, y]; },
+    setWeather: function (wx, rate, lapse) { st.wx = wx; if (rate != null) st.rate = rate; if (lapse != null) st.lapse = lapse; if (real) real.weather(st); },
+    setDepth: function (inches) { st.depth = inches; if (real) real.depth(inches); },
     shot: function () { draw(); return canvas.toDataURL('image/png'); },
     shotAt: function (name, w, h) {
       var keep = { p: camera.position.clone(), t: controls.target.clone(), fov: camera.fov, a: camera.aspect, roof: st.roof, elev: st.elev };

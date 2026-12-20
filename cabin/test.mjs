@@ -1,7 +1,8 @@
 // Runs the built cabin page in headless Chrome and checks the 3D viewer's Realistic view: that the page opens
 // in it (and in the plain view with ?plain), that it leaves the plain view exactly as it was, swaps snow and
-// grass with the season, loads its textures once, draws without shader or console errors, and that its
-// frame-rate guard waits for the page to settle and steps down in order on desktop and phones.
+// grass with the season, loads its textures once, draws without shader or console errors, that the snow depth,
+// the weather and the walk view do what their controls say, and that its frame-rate guard waits for the page
+// to settle and steps down in order on desktop and phones.
 // Most checks open the page with ?plain, so they start from a page that never turned the Realistic view on.
 // Usage: npm run cabin:test   (run npm run cabin:build first; uses the installed Google Chrome, or CHROME_PATH)
 // Exits 1 if any check fails. Checks compare renders made in the same browser, so they don't depend on the GPU.
@@ -51,7 +52,7 @@ function season(s, hour) { st.season = s; v.setSun(s, hour == null ? 12 : hour);
 function design(o) { APP.o = Object.assign({}, MODEL.inputs.defaults, o || {}); APP.renderAll(); }
 async function shots() { var out = []; for (var name of ['se', 'nw', 'garage', 'inside', 'plan']) { v.setView(name, true); await frames(2); out.push(v.shotAt(name, 480, 300)); } return out; }
 function visible() { var m = real().debug().model; return { snow: m.groundSnow.visible, roofSnow: !!m.roofSnow.parent && m.roofSnow.parent.visible, grass: m.grass.some(function (g) { return g.visible; }) }; }
-function guardState() { var g = real().debug(); return { step: g.guard.step, on: g.guard.on, grass: g.grassShare, post: g.usePost, cap: g.ratioCap, ratio: v.debug().renderer.getPixelRatio() }; }
+function guardState() { var g = real().debug(); return { step: g.guard.step, on: g.guard.on, grass: g.grassShare, precip: g.precipShare, post: g.usePost, cap: g.ratioCap, ratio: v.debug().renderer.getPixelRatio() }; }
 `;
 
 const dir = mkdtempSync(join(tmpdir(), 'cabin-test-'));
@@ -142,6 +143,10 @@ try {
     "v.select('EXT-BB'); await frames(3);",
     "realOn(); await textures(); v.select('EXT-BB'); await frames(3); v.set('real', false); await frames(3);");
 
+  await roundTrip('Round trip: snow depth, snowfall and a walk while on',
+    'await frames(3);',
+    "realOn(); await textures(); v.setDepth(60); v.setWeather('precip', 3); v.walk(true); await frames(6); v.set('real', false); await frames(3);");
+
   await check('See-through walls stay see-through when the textures arrive', async () => {
     await load();
     const r = await run(`realOn(); v.set('see', true); await textures(); await frames(2); var bad = 0, n = 0;
@@ -161,6 +166,124 @@ try {
     const want = { winter: { snow: true, roofSnow: true, grass: false }, summer: { snow: false, roofSnow: false, grass: true }, winterAgain: { snow: true, roofSnow: false, grass: false } };
     const bad = Object.keys(want).filter((k) => JSON.stringify(r[k]) !== JSON.stringify(want[k]));
     return bad.map((k) => `${k}: ${JSON.stringify(r[k])}, expected ${JSON.stringify(want[k])}`).join('; ');
+  });
+
+  // the weather checks pause the page's frames and feed in a tenth of a second at a time
+  const FEED = `realOn(); await frames(2); var R = real(), feed = R.frame, t = 1e7, cam = v.debug().camera; R.frame = function () {}; feed(t, cam);
+    R.debug().guard.step = 3; // the guard has nothing left to do, so slow frames change nothing here
+    function secs(s) { for (var i = 0; i < s * 10; i++) { t += 100; feed(t, cam); } }
+    function W() { return R.debug().W; }`;
+  const near = (a, b, tol = 0.01) => Math.abs(a - b) <= tol;
+
+  await check('Snow depth moves the ground, the roof and the walk height together', async () => {
+    await load();
+    const r = await run(`realOn(); await frames(2); var R = real(), m = R.debug().model, g = m.groundSnow.geometry, out = {};
+      // the mesh's own vertex at x 60, z 70: one row a foot from -138, one column a foot from -156
+      var k = (70 + 138) * 297 + (60 + 156), P = [g.attributes.position].concat(g.morphAttributes.position);
+      out.at = [P[0].getX(k), P[0].getZ(k)];
+      [['thin', 2, 0], ['ref', 16, 1], ['deep', 72, 2], ['mid', 44, -1]].forEach(function (c) {
+        v.setDepth(c[1]);
+        out[c[0]] = { y: R.ground(60, 70).y, mesh: c[2] < 0 ? null : P[c[2]].getY(k), ground: m.groundSnow.morphTargetInfluences.slice(), roof: m.roofSnow.morphTargetInfluences.slice(), trees: R.debug().treeSnow };
+      });
+      out.normals = g.morphAttributes.normal.length; out.inside = R.ground(0, 0).blocked; out.open = R.ground(60, 70).blocked;
+      return out;`);
+    const p = [];
+    if (r.at[0] !== 60 || r.at[1] !== 70) p.push(`the vertex read is at ${r.at}, not 60, 70`);
+    for (const k of ['thin', 'ref', 'deep']) if (!near(r[k].y, r[k].mesh, 0.002)) p.push(`${k}: the walk height ${r[k].y} is not the mesh's ${r[k].mesh}`);
+    const want = { thin: [0, 0], ref: [1, 0], deep: [0, 1], mid: [0.5, 0.5] };
+    for (const k in want) for (const part of ['ground', 'roof']) if (!r[k][part].every((x, i) => near(x, want[k][i]))) p.push(`${k}: ${part} snow blend is ${r[k][part]}`);
+    if (!(r.thin.y < 0.4 && r.ref.y > 0.8 && r.ref.y < 2.2 && r.deep.y > 4 && r.deep.y < 9 && r.mid.y > r.ref.y && r.mid.y < r.deep.y)) p.push(`depths in the open: ${[r.thin.y, r.ref.y, r.mid.y, r.deep.y].map((x) => x.toFixed(2))} ft`);
+    if (!(r.thin.trees < r.ref.trees) || r.ref.trees !== 1) p.push(`tree snow ${r.thin.trees}, ${r.ref.trees}`);
+    if (r.normals !== 2) p.push('the snow has no blended normals');
+    if (!r.inside || r.open) p.push(`blocked inside the house: ${r.inside}, in the open: ${r.open}`);
+    return p.join('; ');
+  });
+
+  await check('Snow builds up at the rate it falls, in winter only, and stops at 6 ft', async () => {
+    await load();
+    const r = await run(`${FEED} var out = {};
+      v.setDepth(10); v.setWeather('precip', 1, 3600); secs(2); out.oneInch = W().depth;      // an inch a second at this speed
+      v.setDepth(10); v.setWeather('precip', 3, 3600); secs(2); out.threeInch = W().depth;
+      v.setDepth(10); v.setWeather('precip', 3, 1); secs(2); out.realTime = W().depth;
+      v.setWeather('clear', 3, 3600); secs(2); out.clear = W().depth;
+      season('summer'); v.setWeather('precip', 3, 3600); secs(2); out.summer = W().depth;
+      season('winter'); v.setDepth(71); secs(2); out.cap = W().depth; out.state = st.depth; out.slider = document.getElementById('depth').value; out.read = document.getElementById('depth-out').textContent;
+      R.frame = feed; return out;`);
+    const p = [];
+    if (!near(r.oneInch, 12)) p.push(`1 in/hr for 2 hours left ${r.oneInch} in, expected 12`);
+    if (!near(r.threeInch, 16)) p.push(`3 in/hr for 2 hours left ${r.threeInch} in, expected 16`);
+    if (!near(r.realTime, 10 + 3 * 2 / 3600, 0.0002)) p.push(`in real time, 2 seconds at 3 in/hr left ${r.realTime} in`);
+    if (r.clear !== r.realTime) p.push('it built up under a clear sky');
+    if (r.summer !== r.clear) p.push('it built up in summer');
+    if (r.cap !== 72 || r.state !== 72 || r.slider !== '72' || r.read !== '72 in') p.push(`at the cap: depth ${r.cap}, state ${r.state}, slider ${r.slider}, readout ${r.read}`);
+    return p.join('; ');
+  });
+
+  await check('Weather: overcast dims the sun, snow falls in winter and rain in summer, and clear puts it all back', async () => {
+    await load();
+    const r = await run(`${FEED} var d = R.debug(), sun = v.debug().scene.children.filter(function (o) { return o.isDirectionalLight; })[0];
+      function now() { return { cover: W().cover, fall: W().fall, sun: sun.intensity, on: d.precip.visible, flakes: d.flakes[0].visible, drops: d.drops[0].visible, count: d.flakes[0].geometry.drawRange.count, fog: v.debug().scene.fog.far }; }
+      var out = { clear: now() };
+      v.setWeather('overcast'); secs(6); out.overcast = now();
+      v.setWeather('precip', 0.75); secs(6); out.light = now();
+      v.setWeather('precip', 3); secs(6); out.heavy = now();
+      season('summer'); secs(1); out.rain = now();
+      season('winter'); v.setWeather('clear'); secs(6); out.again = now();
+      R.frame = feed; return out;`);
+    const p = [], c = r.clear;
+    if (c.cover !== 0 || c.on || c.fog !== 11000) p.push(`clear: ${JSON.stringify(c)}`);
+    if (r.overcast.cover !== 1 || r.overcast.on || !(r.overcast.sun < c.sun * 0.1)) p.push(`overcast: ${JSON.stringify(r.overcast)}`);
+    if (!r.light.on || !r.light.flakes || r.light.drops || r.light.fall !== 0.25) p.push(`light snow: ${JSON.stringify(r.light)}`);
+    if (!(r.heavy.count > r.light.count * 2) || !(r.heavy.fog < r.light.fog) || !(r.heavy.fog < 2000)) p.push(`heavy snow: ${JSON.stringify(r.heavy)}, light: ${JSON.stringify(r.light)}`);
+    if (!r.rain.on || r.rain.flakes || !r.rain.drops) p.push(`summer: ${JSON.stringify(r.rain)}`);
+    if (['cover', 'fall', 'sun', 'on', 'fog'].some((k) => r.again[k] !== c[k])) p.push(`clear again: ${JSON.stringify(r.again)}, at first: ${JSON.stringify(c)}`);
+    return p.join('; ');
+  });
+
+  await check('Weather controls: snowing loads the roof, summer turns it to rain, and the card hides with the plain view', async () => {
+    await load();
+    const r = await run(`function click(sel) { document.querySelector(sel).click(); } function el(id) { return document.getElementById(id); }
+      var out = { hiddenPlain: el('wxcard').hidden }; click('[data-toggle=real]'); real().debug().guard.on = false; out.hiddenReal = el('wxcard').hidden;
+      el('depth').value = 50; el('depth').dispatchEvent(new Event('input')); out.deepRoof = st.snow; click('[data-toggle=snow]');
+      out.before = { rate: el('rate').disabled, lapse: document.querySelector('[data-lapse]').disabled };
+      click('[data-wx=precip]'); el('rate').value = 2.5; el('rate').dispatchEvent(new Event('input')); click('[data-lapse="60"]');
+      out.snowing = { wx: st.wx, rate: st.rate, lapse: st.lapse, roof: st.snow, read: el('rate-out').textContent, label: el('wx-precip').textContent, rateOff: el('rate').disabled };
+      el('depth').value = 30; el('depth').dispatchEvent(new Event('input')); out.depth = { st: st.depth, real: real().debug().W.depth, read: el('depth-out').textContent };
+      click('[data-season=summer]'); out.summer = { label: el('wx-precip').textContent, read: el('rate-out').textContent, depthOff: el('depth').disabled, roof: st.snow };
+      click('[data-season=winter]'); out.winter = { roof: st.snow, pressed: document.querySelector('[data-wx=precip]').getAttribute('aria-pressed') };
+      return out;`);
+    const want = { hiddenPlain: true, hiddenReal: false, deepRoof: true, before: { rate: true, lapse: true },
+      snowing: { wx: 'precip', rate: 2.5, lapse: 60, roof: true, read: '2.5 in/hr', label: 'Snowing', rateOff: false }, depth: { st: 30, real: 30, read: '30 in' },
+      summer: { label: 'Rain', read: 'Heavy', depthOff: true, roof: false }, winter: { roof: true, pressed: 'true' } };
+    return Object.keys(want).filter((k) => JSON.stringify(r[k]) !== JSON.stringify(want[k])).map((k) => `${k}: ${JSON.stringify(r[k])}, expected ${JSON.stringify(want[k])}`).join('; ');
+  });
+
+  await check('Walk view: eye height on the snow, keys move, walls stop, and a view chip hands the camera back', async () => {
+    await load();
+    const r = await run(`function key(type, code) { document.dispatchEvent(new KeyboardEvent(type, { code: code, bubbles: true })); }
+      realOn(); await frames(3); v.setDepth(40); var cam = v.debug().camera, R = real(), out = {};
+      document.querySelector('[data-walk]').click(); await frames(4);
+      out.on = { walking: v.walking(), chip: document.querySelector('[data-walk]').getAttribute('aria-pressed'), pad: document.getElementById('walkpad').hidden, fov: cam.fov };
+      var g = R.ground(cam.position.x, cam.position.z); out.eye = cam.position.y - g.y; out.snow = g.y; out.startBlocked = g.blocked;
+      var d0 = Math.hypot(cam.position.x, cam.position.z); key('keydown', 'KeyW'); await wait(1000); key('keyup', 'KeyW'); await frames(2);
+      out.walked = d0 - Math.hypot(cam.position.x, cam.position.z);
+      // keep walking at the cabin: the wall stops it
+      key('keydown', 'KeyW'); key('keydown', 'ShiftLeft'); await wait(6000); key('keyup', 'KeyW'); key('keyup', 'ShiftLeft'); await frames(2);
+      out.stopped = { blocked: R.ground(cam.position.x, cam.position.z).blocked, inHouse: Math.abs(cam.position.x) < 16 && Math.abs(cam.position.z) < 12 };
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await frames(2);
+      out.off = { walking: v.walking(), chip: document.querySelector('[data-walk]').getAttribute('aria-pressed'), pad: document.getElementById('walkpad').hidden, outside: document.querySelector('[data-view=se]').getAttribute('aria-pressed') };
+      v.setView('se', true); await frames(3); out.back = cam.position.toArray().map(Math.round).join(',') + ' fov ' + cam.fov;
+      v.walk(true); v.set('real', false); out.plain = v.walking();
+      return out;`);
+    const p = [];
+    if (JSON.stringify(r.on) !== JSON.stringify({ walking: true, chip: 'true', pad: false, fov: 62 })) p.push(`on: ${JSON.stringify(r.on)}`);
+    if (!near(r.eye, 5.5, 0.05) || !(r.snow > 1.5) || r.startBlocked) p.push(`eye ${r.eye} ft above snow ${r.snow} ft deep, start blocked: ${r.startBlocked}`);
+    if (!(r.walked > 2 && r.walked < 6.5)) p.push(`a second of walking covered ${r.walked} ft, expected about 4.6`);
+    if (r.stopped.blocked || r.stopped.inHouse) p.push(`walked through the wall: ${JSON.stringify(r.stopped)}`);
+    if (JSON.stringify(r.off) !== JSON.stringify({ walking: false, chip: 'false', pad: true, outside: 'true' })) p.push(`after Esc: ${JSON.stringify(r.off)}`);
+    if (!/ fov 40$/.test(r.back)) p.push(`the Outside view came back as ${r.back}`);
+    if (r.plain) p.push('still walking in the plain view');
+    return p.join('; ');
   });
 
   await check('Textures load once and are applied, however often Realistic is toggled', async () => {
@@ -188,6 +311,8 @@ try {
       ['se', 'nw', 'inside', 'plan', 'garage', 'N', 'E'].forEach(function (name) { v.setView(name, true); }); await frames(2);
       design({ found: 'crawl', garage: false, entry: false, cover: false }); await frames(2); design(); await frames(2);
       v.flyby(); await wait(800); v.stopFlyby(); v.set('real', false); await frames(2); realOn(); await frames(2);
+      v.setWeather('precip', 3); v.setDepth(72); await frames(4); v.walk(true); await frames(3); season('summer'); await frames(4);
+      v.setWeather('overcast'); await frames(2); v.setView('se', true); season('winter'); v.setWeather('clear'); v.setDepth(2); await frames(2); v.setDepth(16);
       return v.debug().renderer.info.programs.filter(function (p) { return p.diagnostics && !p.diagnostics.runnable; }).map(function (p) { return p.name; });`);
     const logged = errors.slice(before);
     return [r.length ? `shader programs that failed to compile: ${r.join(', ')}` : '', logged.length ? `console errors: ${logged[0]}` : ''].filter(Boolean).join('; ');
@@ -222,10 +347,24 @@ try {
     return '';
   });
 
+  await check('Frame-rate guard watches again when snow starts to fall', async () => {
+    await load();
+    const g = await run(`v.set('real', true); var r = real(), feed = r.frame, t = 1e7; r.frame = function () {};
+      function fed(n, ms) { for (var i = 0; i < n; i++) { t += ms; feed(t, v.debug().camera); } }
+      await textures(); fed(120, 1000 / 60); var out = { settled: guardState() };
+      v.setWeather('overcast'); out.overcast = guardState().on; v.setWeather('precip', 3); out.snowing = guardState().on;
+      fed(100, 33.3); out.slow = guardState(); r.frame = feed; return out;`);
+    const p = [];
+    if (g.settled.on || g.settled.step !== 0) p.push(`it had not settled at 60 fps: ${JSON.stringify(g.settled)}`);
+    if (g.overcast || !g.snowing) p.push(`watching under overcast: ${g.overcast}, once it snows: ${g.snowing}`);
+    if (g.slow.step !== 1 || g.slow.precip !== 0.5) p.push(`slow frames in snow: ${JSON.stringify(g.slow)}`);
+    return p.join('; ');
+  });
+
   await check('Frame-rate guard on desktop: half the grass, 1.5x pixels, then no post pass', async () => {
     await load();
     const g = await run(guardRun);
-    return guardProblems(g, [(s) => s.step === 1 && s.grass === 0.5 && s.post, (s) => s.step === 2 && s.cap === 1.5 && s.post, (s) => s.step === 3 && !s.post]);
+    return guardProblems(g, [(s) => s.step === 1 && s.grass === 0.5 && s.precip === 0.5 && s.post, (s) => s.step === 2 && s.cap === 1.5 && s.post, (s) => s.step === 3 && !s.post]);
   });
 
   await check('Phone version: 1.5x pixels, plain pixels back when off, guard steps', async () => {

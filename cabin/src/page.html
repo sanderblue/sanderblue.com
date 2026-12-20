@@ -34,6 +34,7 @@
             <button type="button" class="chip" data-view="inside" aria-pressed="false">Inside</button>
             <button type="button" class="chip" data-view="plan" aria-pressed="false">Plan</button>
             <button type="button" class="chip" data-view="garage" aria-pressed="false">Garage</button>
+            <button type="button" class="chip" data-walk aria-pressed="false" title="Walk around the site at eye height">Walk</button>
             <span class="elev" role="group" aria-label="Elevations"><button type="button" class="chip sm" data-view="N" aria-pressed="false" title="North elevation">N</button><button type="button" class="chip sm" data-view="E" aria-pressed="false" title="East elevation">E</button><button type="button" class="chip sm" data-view="S" aria-pressed="false" title="South elevation">S</button><button type="button" class="chip sm" data-view="W" aria-pressed="false" title="West elevation">W</button></span>
           </div>
           <div role="group" aria-label="Show or hide">
@@ -45,6 +46,7 @@
           </div>
         </div>
         <div id="info" class="info" hidden></div>
+        <div id="walkpad" hidden aria-hidden="true"><i></i></div>
         <div class="sunbar">
           <div class="seasons" role="group" aria-label="Season">
             <button type="button" class="chip" data-season="winter" aria-pressed="true">Winter</button>
@@ -56,6 +58,24 @@
         <div id="glnote" hidden><p>The 3D view needs WebGL, and this browser does not offer it. The plan, costs and drawings below still work.</p></div>
       </div>
       <aside class="rail" aria-label="Model controls">
+        <div class="card" id="wxcard" hidden>
+          <h3>Weather</h3>
+          <div class="seg" role="group" aria-label="Weather">
+            <button type="button" class="segbtn sm" data-wx="clear" aria-pressed="true">Clear</button>
+            <button type="button" class="segbtn sm" data-wx="overcast" aria-pressed="false">Overcast</button>
+            <button type="button" class="segbtn sm" data-wx="precip" id="wx-precip" aria-pressed="false">Snowing</button>
+          </div>
+          <label class="slider wide"><span id="rate-l">Snowfall</span><input type="range" id="rate" min="0.25" max="3" step="0.25" value="1" aria-label="How hard it snows or rains" disabled><output id="rate-out">None</output></label>
+          <label class="slider wide"><span>On the ground</span><input type="range" id="depth" min="2" max="72" step="1" value="16" aria-label="Snow depth on the ground, inches"><output id="depth-out">16 in</output></label>
+          <div class="cutrow">
+            <span class="mini">Snow builds up</span>
+            <div class="seg" role="group" aria-label="How fast the snow builds up">
+              <button type="button" class="segbtn sm" data-lapse="1" aria-pressed="false" disabled>In real time</button>
+              <button type="button" class="segbtn sm" data-lapse="60" aria-pressed="false" disabled>An hour a minute</button>
+              <button type="button" class="segbtn sm" data-lapse="360" aria-pressed="true" disabled>An hour in 10 s</button>
+            </div>
+          </div>
+        </div>
         <div class="card">
           <h3>Take it apart</h3>
           <label class="slider"><span>Explode</span><input type="range" id="explode" min="0" max="100" step="1" value="0" aria-label="Explode layers"><output id="explode-out">0%</output></label>
@@ -87,7 +107,7 @@
         </div>
       </aside>
     </div>
-    <p class="hint">Drag to orbit. Scroll or pinch to zoom. Click any part to see what it is, what it costs and which drawing shows it.</p>
+    <p class="hint" id="viewhint">Drag to orbit. Scroll or pinch to zoom. Click any part to see what it is, what it costs and which drawing shows it.</p>
   </section>
 
   <section class="sec" id="plan-sec" aria-labelledby="h-plan">
