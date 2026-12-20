@@ -364,7 +364,14 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
   // Walk: first person, at eye height on whatever the realistic view has on the ground, at a walking pace.
   // W A S D or the arrow keys move (Shift runs), a drag looks around, and on a touch screen the page's pad moves.
   // Buildings, posts and trunks stop you, and so does the edge of the lot's own trees.
-  var WALK = { eye: 5.5, fov: 62, pace: 4.6, run: 13 }, walk = null, keys = {}, pad = [0, 0], look = null;
+  // In snow a foot goes down every stride of ground actually covered, either side of the line you walk, toes the
+  // way you face; stopping brings the feet together. The eyes sink with the boots.
+  var WALK = { eye: 5.5, fov: 62, pace: 4.6, run: 13, stride: 2.4, runStride: 4.3, feet: 0.27 }, walk = null, keys = {}, pad = [0, 0], look = null;
+  function footDown(run) {
+    var s = walk.side, yaw = walk.yaw + Math.PI, rx = -Math.cos(yaw), rz = Math.sin(yaw);
+    walk.side = -s;
+    real.foot(walk.x + rx * s * WALK.feet, walk.z + rz * s * WALK.feet, yaw - s * 0.12, s, run); // a little toe-out
+  }
   function startWalk() {
     if (walk) return true;
     if (!st.real && !setReal(true)) return false;
@@ -374,7 +381,8 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
     var from = Math.hypot(camera.position.x, camera.position.z) > 20 ? camera.position.toArray() : viewPose('se').p;
     var a = Math.atan2(from[2], from[0]), r = Math.max(38, Math.min(75, Math.hypot(from[0], from[2]))), x, z;
     for (var i = 0; i < 30; i++, r += 3) { x = Math.cos(a) * r; z = Math.sin(a) * r; if (!real.ground(x, z).blocked) break; }
-    walk = { x: x, z: z, y: null, yaw: Math.atan2(x, z), pitch: 0.05, last: performance.now() };
+    walk = { x: x, z: z, y: null, yaw: Math.atan2(x, z), pitch: 0.05, last: performance.now(), side: 1, dist: 0, moving: false };
+    footDown(false); footDown(false); // standing there
     keys = {}; pad = [0, 0]; look = null;
     controls.enabled = false; camera.fov = WALK.fov; camera.updateProjectionMatrix();
     st.elev = false; st.roof = true;
@@ -399,11 +407,17 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
       var d = (keys.run ? WALK.run : WALK.pace) * dt, sy = Math.sin(walk.yaw), cy = Math.cos(walk.yaw), B = real.bounds;
       var nx = Math.max(B.x0, Math.min(B.x1, walk.x + (-sy * f + cy * sd) * d)), nz = Math.max(B.z0, Math.min(B.z1, walk.z + (-cy * f - sy * sd) * d));
       // one axis at a time, so you slide along a wall rather than stick to it
+      var ox = walk.x, oz = walk.z, stride = keys.run ? WALK.runStride : WALK.stride;
       if (!real.ground(nx, walk.z).blocked) walk.x = nx;
       if (!real.ground(walk.x, nz).blocked) walk.z = nz;
+      walk.dist += Math.hypot(walk.x - ox, walk.z - oz);
+      if (walk.dist >= stride) { walk.dist -= stride; walk.moving = true; footDown(!!keys.run); }
+    } else if (walk.moving) { // a short last step, then the other foot alongside
+      if (walk.dist > 0.35 * WALK.stride) footDown(false);
+      footDown(false); walk.dist = 0; walk.moving = false;
     }
     // the eyes follow the ground a little behind the feet, so a bank or a drift is a climb and not a jump
-    var y = real.ground(walk.x, walk.z).y + WALK.eye;
+    var g = real.ground(walk.x, walk.z), y = g.y - 0.85 * g.sink + WALK.eye;
     walk.y = walk.y === null ? y : walk.y + (y - walk.y) * (1 - Math.exp(-dt * 9));
     camera.position.set(walk.x, walk.y, walk.z); camera.rotation.set(walk.pitch, walk.yaw, 0, 'YXZ');
   }

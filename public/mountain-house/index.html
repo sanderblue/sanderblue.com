@@ -13697,6 +13697,102 @@ var REAL = (function () {
     '  #include <encodings_fragment>',
     '}'].join('\n');
 
+  // Footprints. Each is a card lying a little above the snow, lit by a copy of the ground snow's material, that
+  // looks down into a boot-shaped hole by marching the view ray through a height field (parallax occlusion).
+  // Units inside are inches; local x is across the foot (+ to the walker's right), y along it (+ toward the toe).
+  // The card's four corners carry their height under each of the three snow shapes (aH0..2), blended with the
+  // ground's own morph weights (uMix), so it rides the snow at any depth. aS: sink, born, running, seed.
+  // born is the snowfall total (uFallen) when the foot came down: what has fallen since softens the tread, then
+  // slumps the walls, then makes the hole shallower until it is gone. aD is the open snow depth there under the
+  // three shapes, so a print is never deeper than the snow it is in.
+  var FOOT_RIM = 'min( 0.8, 0.1 + 0.11 * s ) * exp( -h / 0.9 )';
+  var FOOT_V = [
+    ['#include <common>', '$\nattribute vec4 aFoot;\nattribute vec4 aH0;\nattribute vec4 aH1;\nattribute vec4 aH2;\nattribute vec4 aD;\nattribute vec4 aS;\nuniform vec3 uMix;\nuniform float uFallen;\nvarying vec2 vL;\nvarying vec4 vP;\nvarying vec3 vTu;\nvarying vec3 vTv;\nvarying vec3 vN;\nvarying float vSide;\nvarying float vTop;'],
+    ['#include <beginnormal_vertex>', 'vec3 objectNormal = vec3( 0.0, 1.0, 0.0 );'],
+    ['#include <begin_vertex>', [
+      'vec4 cm = vec4( ( 1.0 - uv.x ) * ( 1.0 - uv.y ), uv.x * ( 1.0 - uv.y ), ( 1.0 - uv.x ) * uv.y, uv.x * uv.y );',
+      'float sy = sin( aFoot.z ), cy = cos( aFoot.z );',
+      'vec2 l = vec2( mix( - FOOT_W, FOOT_W, uv.x ), mix( FOOT_B, FOOT_F, uv.y ) ); vSide = aFoot.w;',
+      'float s = max( min( aS.x, dot( uMix, aD.xyz ) - 0.3 ), 0.0 ), h = max( uFallen - aS.y, 0.0 );',
+      'vP = vec4( s, h, aS.z, aS.w ); vTop = 1.45 * ' + FOOT_RIM + ' + 0.06;',
+      // the card's slope across and along the foot, from its corners, so the print lies in the snow's surface at its true size
+      'vec4 hc = uMix.x * aH0 + uMix.y * aH1 + uMix.z * aH2;',
+      'float su = 6.0 * ( hc.y - hc.x + hc.w - hc.z ) / ( 2.0 * FOOT_W ), sv = 6.0 * ( hc.z - hc.x + hc.w - hc.y ) / ( FOOT_F - FOOT_B );',
+      'vTu = normalize( vec3( - cy, su, sy ) ); vN = normalize( cross( vTu, vec3( sy, sv, cy ) ) ); vTv = cross( vN, vTu );',
+      'vL = l * vec2( sqrt( 1.0 + su * su ), sqrt( 1.0 + sv * sv ) );',
+      'vec3 transformed = vec3( aFoot.x + ( - cy * l.x + sy * l.y ) / 12.0, dot( cm, hc ), aFoot.y + ( sy * l.x + cy * l.y ) / 12.0 ) + vN * ( vTop / 12.0 );'].join('\n')],
+    // The ground mesh is straight between its grid points while the card follows the snow's own curve, so where the
+    // snow bends the mesh can stand a little above the card: the card is drawn as if a quarter foot nearer (along the
+    // view, so that is a quarter foot up), in depth only. A print the new snow has filled, or one deeper than the snow
+    // left under it, is not drawn.
+    ['#include <project_vertex>', '$\n{ vec3 vd = normalize( mvPosition.xyz ); float c = abs( dot( vd, normalize( ( viewMatrix * vec4( vN, 0.0 ) ).xyz ) ) );\n  vec4 pz = projectionMatrix * vec4( mvPosition.xyz - vd * min( min( 0.25 / max( c, 0.33 ), 0.75 ), 0.5 * length( mvPosition.xyz ) ), 1.0 ); gl_Position.z = pz.z / pz.w * gl_Position.w; }\nif ( vP.x - 0.6 * vP.y < 0.04 ) gl_Position = vec4( 0.0, 0.0, 2.0, 1.0 );']
+  ];
+  var FOOT_F = [
+    ['#include <common>', '$\nvarying vec2 vL;\nvarying vec4 vP;\nvarying vec3 vTu;\nvarying vec3 vTv;\nvarying vec3 vN;\nvarying float vSide;\nvarying float vTop;\n' + [
+      'float fSmin( float a, float b, float k ) { float h = clamp( 0.5 + 0.5 * ( b - a ) / k, 0.0, 1.0 ); return mix( b, a, h ) - k * h * ( 1.0 - h ); }',
+      'float fEll( vec2 p, vec2 c, vec2 r ) { return ( length( ( p - c ) / r ) - 1.0 ) * min( r.x, r.y ); }',
+      // a winter boot about 12.3 by 4.7 in, as the distance to its outline (negative inside); +x is the big toe's side
+      'float fBoot( vec2 p, float drag ) { return fSmin( fEll( p, vec2( 0.3, 2.4 + 0.5 * drag ), vec2( 2.35, 3.9 + 0.5 * drag ) ), fEll( p, vec2( - 0.15, - 3.7 ), vec2( 1.8, 2.3 ) ), 1.6 ); }',
+      // height in inches against the untouched snow at a point of the print; fine adds the tread and crumbs
+      'float fH( vec2 p, float fine ) {',
+      '  float s = vP.x, h = vP.y, run = vP.z, sd = vP.w;',
+      '  vec2 q = vec2( - p.x * vSide, p.y );',
+      '  float pw = clamp( ( s - 4.0 ) / 8.0, 0.0, 1.0 );', // how much of it went into soft powder
+      '  float drag = clamp( ( s - 5.0 ) * 0.45, 0.0, 4.0 ) * ( 1.0 - run );', // a boot leaving deep powder drags a slot forward
+      '  vec2 cr = vec2( rNoise( p * 0.8 + sd * 17.0 ), rNoise( p * 0.8 + sd * 31.0 + 5.0 ) ) - 0.5;', // the powder crumbles unevenly at the edge
+      '  float d = fBoot( q + cr * ( 0.35 + 0.5 * pw ), drag ) + 0.3 * h, b = 0.15 + 0.35 * pw + 0.55 * h;',
+      '  float inside = 1.0 - smoothstep( - b, b, d );',
+      '  float prof = 1.0 - 0.16 * exp( - pow( ( q.y + 1.3 ) / 1.6, 2.0 ) );', // the arch presses least
+      '  prof *= mix( 1.0, 0.55 + 0.45 * smoothstep( - 5.0, 4.0, q.y ), run );', // a running foot lands on its toes
+      '  prof *= 1.0 - 0.55 * smoothstep( 5.0, 6.3 + drag, q.y ) * step( 0.01, drag );',
+      '  float H = - max( 0.0, s - 0.6 * h ) * prof * inside;',
+      '  if ( fine > 0.0 ) {',
+      // lug tread, crisp in packed snow and lost in powder: chevrons under the ball, blocks under the heel, a channel round the edge
+      '    float tr = fine * exp( - h / 0.3 ) * smoothstep( 0.4, 1.2, s ) * ( 1.0 - pw ) * smoothstep( - 0.2, - 0.8, d );',
+      '    float lug = smoothstep( - 0.3, 0.3, mix( sin( q.x * 4.6 ) * sin( q.y * 4.6 + 1.0 ), sin( ( q.y + abs( q.x - 0.2 ) * 0.7 ) * 6.6 ), smoothstep( - 2.2, - 0.8, q.y ) ) );',
+      '    H += tr * ( 0.24 * lug - 0.2 * smoothstep( - 0.85, - 0.3, d ) );',
+      '    H += fine * 0.14 * exp( - h / 0.6 ) * smoothstep( 0.62, 0.86, rNoise( p * 1.6 + sd * 9.0 ) ) * inside;', // crumbs fallen in from the walls
+      '  }',
+      // the snow the boot pushed aside stands in a lumpy rim; running kicks a spray of clumps past the toe
+      '  float rimH = ' + FOOT_RIM + ';',
+      '  float rim = rimH * exp( - pow( ( d - 0.45 - 0.03 * s ) / ( 0.5 + 0.05 * s ), 2.0 ) ) * ( 0.5 + 0.9 * rNoise( p * 1.1 + sd * 3.0 ) );',
+      '  if ( run > 0.0 ) rim += run * rimH * smoothstep( 0.6, 0.82, rNoise( p * 1.3 + sd * 5.0 ) ) * smoothstep( 5.5, 7.5, q.y ) * ( 1.0 - smoothstep( 9.5, 12.0, q.y ) ) * exp( - q.x * q.x / 8.0 );',
+      '  return H + rim * ( 1.0 - inside );',
+      '}'].join('\n')],
+    // find where the view ray meets the height field, and from there the point, normal, light and cover of the pixel;
+    // the rest of the material then shades that point (vRW stands for it from here on)
+    ['#include <clipping_planes_fragment>', '$\nvec3 pW = vRW, pN = vec3( 0.0, 1.0, 0.0 ), pB = pN; float pA = 1.0, pSh = 1.0, pAO = 1.0, pPack = 0.0;\n{\n' + [
+      'vec3 fR = normalize( vTu ), fF = normalize( vTv ), fN = normalize( vN ), V = normalize( vRW - cameraPosition );',
+      'vec3 dl = vec3( dot( V, fR ), dot( V, fF ), dot( V, fN ) );',
+      'float dist = length( vRW - cameraPosition ), fine = 1.0 - smoothstep( 12.0, 35.0, dist ), top = vTop;',
+      'float tEnd = min( ( top + vP.x + 0.6 ) / max( - dl.z, 0.02 ), 30.0 ), n = floor( mix( float( FOOT_STEPS ), 6.0, smoothstep( 15.0, 60.0, dist ) ) ), dt = tEnd / n, ta = 0.0, tb = tEnd;',
+      'bool hit = false;',
+      'for ( int i = 1; i <= FOOT_STEPS; i ++ ) { if ( float( i ) > n ) break; float t = dt * float( i ); if ( top + dl.z * t <= fH( vL + dl.xy * t, 0.0 ) ) { tb = t; hit = true; break; } ta = t; }',
+      'if ( ! hit ) discard;', // a grazing ray that runs off the card: the ground there is untouched
+      'for ( int i = 0; i < 5; i ++ ) { float m = 0.5 * ( ta + tb ); if ( top + dl.z * m <= fH( vL + dl.xy * m, fine ) ) tb = m; else ta = m; }',
+      'vec2 ph = vL + dl.xy * tb; float hz = fH( ph, fine ), e = 0.06;',
+      'pW = vRW + V * ( tb / 12.0 );',
+      'vec2 g = vec2( fH( ph + vec2( e, 0.0 ), fine ) - fH( ph - vec2( e, 0.0 ), fine ), fH( ph + vec2( 0.0, e ), fine ) - fH( ph - vec2( 0.0, e ), fine ) ) / ( 2.0 * e );',
+      'vec3 nl = normalize( vec3( - g, 1.0 ) ); pN = normalize( fR * nl.x + fF * nl.y + fN * nl.z );',
+      // down in the hole the walls hide more of the sky (the boot is about 2.5 in from the middle to its side), and the floor is
+      // packed snow, a shade grayer, till new snow covers it
+      // and what sky a wall does see is above, through the opening, so its sky light comes as if it faced up (a bent normal)
+      'pB = normalize( mix( pN, fN, 0.9 * smoothstep( 0.0, 2.0, - hz ) ) );',
+      'float s = max( vP.x, 0.5 ); pAO = 1.0 - 0.6 * max( - hz, 0.0 ) / ( max( - hz, 0.0 ) + 2.5 ); pPack = smoothstep( 0.25, 0.75, - hz / s ) * exp( - vP.y / 0.4 );',
+      '#ifdef FOOT_SHADOW', // the walls and the rim shade the floor from the sun
+      'vec3 sl = vec3( dot( uSunDir, fR ), dot( uSunDir, fF ), dot( uSunDir, fN ) );',
+      'if ( sl.z > 0.02 && hz < top - 0.05 ) { float st = min( ( top - hz ) / sl.z, 24.0 ) / 8.0, occ = 0.0; for ( int i = 1; i <= 8; i ++ ) { float t = st * float( i ); occ = max( occ, ( fH( ph + sl.xy * t, 0.0 ) - hz - sl.z * t ) * 3.0 ); } pSh = 1.0 - clamp( occ, 0.0, 1.0 ); }',
+      '#endif',
+      // untouched snow is left to the ground beneath, so the card has no edge
+      'vec2 qn = ( ph - vec2( 0.0, 0.5 * ( FOOT_F + FOOT_B ) ) ) / vec2( FOOT_W, 0.5 * ( FOOT_F - FOOT_B ) );',
+      'pA = clamp( max( abs( hz ) / 0.06, length( g ) * 4.0 ), 0.0, 1.0 ) * ( 1.0 - smoothstep( 0.8, 1.0, max( abs( qn.x ), abs( qn.y ) ) ) );',
+      'if ( pA < 0.004 ) discard;'].join('\n') + '\n}\n#define vRW pW'],
+    ['#include <color_fragment>', '$\ndiffuseColor.rgb *= mix( vec3( 1.0 ), vec3( 0.93, 0.95, 0.99 ), pPack ); diffuseColor.a = pA;'],
+    ['#include <normal_fragment_begin>', '$\nnormal = normalize( ( viewMatrix * vec4( pN, 0.0 ) ).xyz ); geometryNormal = normal;']
+  ];
+  var FOOT_LIGHT = [['#include <lights_fragment_begin>', '$\nreflectedLight.directDiffuse *= pSh; reflectedLight.directSpecular *= pSh; geometry.normal = normalize( ( viewMatrix * vec4( pB, 0.0 ) ).xyz );'],
+    ['#include <lights_fragment_end>', '$\nreflectedLight.indirectDiffuse *= pAO; reflectedLight.indirectSpecular *= pAO;']];
+
   /* ---------- the realistic view ---------- */
   // v: { renderer, scene, camera, sun, hemi, fog, MAT }. Everything it adds hangs off one group in the scene.
   function create(T, v) {
@@ -13771,7 +13867,7 @@ var REAL = (function () {
     function reflDirty() { if (refl) { refl.dirty = true; refl.at = performance.now(); } }
     function reflShow() { reflMats.forEach(function (m) { m.envMap = reflOn() ? refl.rt.texture : null; m.needsUpdate = true; }); glassLight(); }
     function captureRefl() {
-      var hide = [roofG, precipG].concat(model.grass, built0 && built0.groups || []), was = hide.map(function (o) { return o.visible; }), au = renderer.shadowMap.autoUpdate;
+      var hide = [roofG, precipG, footMesh].concat(model.grass, built0 && built0.groups || []), was = hide.map(function (o) { return o.visible; }), au = renderer.shadowMap.autoUpdate;
       refl.dirty = false; // a capture that throws is not retried every frame
       try {
         hide.forEach(function (o) { o.visible = false; }); renderer.shadowMap.autoUpdate = false;
@@ -13960,8 +14056,10 @@ var REAL = (function () {
     /* weather: cloud cover, falling snow or rain, and snow building up on the ground */
     // kind is clear, overcast or precip (snow in winter, rain in summer); rate is inches of snow an hour; lapse is
     // how many times faster than life the snow builds up; depth is inches in the open. cover and fall follow the
-    // kind and rate over a second or two; fresh is new snow still on the branches.
-    var RATE_MAX = 3, W = { kind: 'clear', rate: 1, lapse: 360, depth: SNOW_IN.ref, cover: 0, fall: 0, fresh: 0, last: 0, told: SNOW_IN.ref };
+    // kind and rate over a second or two; fresh is new snow still on the branches. fallen counts every inch that
+    // has fallen (or been added with the slider), so footprints know how much has fallen into them; loose is the
+    // new snow not yet settled, which a boot sinks through.
+    var RATE_MAX = 3, W = { kind: 'clear', rate: 1, lapse: 360, depth: SNOW_IN.ref, cover: 0, fall: 0, fresh: 0, last: 0, told: SNOW_IN.ref, fallen: 0, loose: 0 };
     var PN = low ? 8000 : 26000, precipShare = 1, precipG = new T.Group(), db = new T.Vector2(); precipG.visible = false; root.add(precipG);
     var PU = { uTime: time, uPx: { value: 1000 }, uMin: { value: 2 }, uLight: { value: new T.Color(1, 1, 1) }, uRoofs: { value: [0, 1, 2, 3].map(function () { return new T.Vector4(1, 1, -1, -1); }) }, uRoofY: { value: new T.Vector2(0, 0) } };
     function precipGeo(per) { // per: vertices each, 1 for a flake and 2 for a raindrop's line
@@ -13985,6 +14083,7 @@ var REAL = (function () {
       W.depth = clamp(inches, SNOW_IN.min, SNOW_IN.max);
       var w = snowMix(W.depth);
       [model.groundSnow, model.roofSnow].forEach(function (m) { if (m) { m.morphTargetInfluences[0] = w[1]; m.morphTargetInfluences[1] = w[2]; } });
+      FU.uMix.value.fromArray(w);
       loadTrees();
     }
     function ease(key, to, k) { if (W[key] === to) return false; W[key] += (to - W[key]) * k; if (Math.abs(to - W[key]) < 0.004) W[key] = to; return true; }
@@ -13994,10 +14093,13 @@ var REAL = (function () {
       if (winter && precip) {
         var add = W.rate * dt / 3600 * W.lapse; // inches
         W.fresh = Math.min(1, W.fresh + add / 6); // six inches of new snow loads the branches fully
+        W.fallen += add; W.loose += add;
         setDepth(W.depth + add);
         var r = Math.round(W.depth);
         if (r !== W.told) { W.told = r; if (v.onDepth) v.onDepth(r); if (r % 6 === 0) reflDirty(); }
       } else if (W.fresh > 0) { W.fresh = Math.max(0, W.fresh - dt * W.lapse / 3600 / 12); loadTrees(); } // and they shed it over half a day
+      W.loose = Math.min(W.loose, W.depth) * Math.exp(-dt * W.lapse / 3600 / 30); // new snow settles over a day or so
+      FU.uFallen.value = W.fallen;
       if (moved) relight();
       var f = W.fall, on = enabled && plainShown && f > 0.004;
       precipG.visible = on;
@@ -14016,6 +14118,65 @@ var REAL = (function () {
         off.set(((off.x % wrap) + wrap) % wrap, ((off.y % wrap) + wrap) % wrap, ((off.z % wrap) + wrap) % wrap);
       });
     }
+
+    /* footprints (see FOOT_V): the walk view puts a foot down every stride */
+    var FOOT_MAX = low ? 400 : 1200, footN = 0, FQ = {}, SNOW_STEP = low ? 2 : 1; // SNOW_STEP: the ground snow mesh's grid, ft
+    var FU = { uMix: { value: new T.Vector3(0, 1, 0) }, uFallen: { value: 0 }, uSunDir: sunDir, uSpark: { value: 1 }, uForest: forestU, uForestS: forestS };
+    var footGeo = new T.InstancedBufferGeometry(), card = new T.PlaneGeometry(1, 1), FA = {};
+    footGeo.index = card.index; footGeo.setAttribute('position', card.attributes.position); footGeo.setAttribute('uv', card.attributes.uv);
+    ['aFoot', 'aH0', 'aH1', 'aH2', 'aD', 'aS'].forEach(function (k) { FA[k] = new T.InstancedBufferAttribute(new Float32Array(FOOT_MAX * 4), 4).setUsage(T.DynamicDrawUsage); footGeo.setAttribute(k, FA[k]); });
+    footGeo.instanceCount = 0;
+    M.foot = new T.MeshStandardMaterial({ roughness: 0.8, transparent: true, depthWrite: false }); M.foot.color.setRGB(SNOW_RGB[0], SNOW_RGB[1], SNOW_RGB[2]);
+    M.foot.defines = { FOOT_W: '4.75', FOOT_B: '-7.8', FOOT_F: '12.2', FOOT_STEPS: low ? '10' : '22' };
+    if (!low) M.foot.defines.FOOT_SHADOW = '';
+    patch(M.foot, 'foot', FU, [WORLD_V].concat(FOOT_V.slice(0, 3), [WORLD_V2, FOOT_V[3]]),
+      [WORLD_F, SPARKLE_U, [FOREST_F[0], FOREST_F[1].replace('uniform vec3 uSunDir;\n', '')]].concat(FOOT_F, [SPARKLE, SHADOW('0.0')], FOOT_LIGHT, [HAZE]));
+    var footMesh = new T.Mesh(footGeo, M.foot); footMesh.frustumCulled = false; footMesh.receiveShadow = true; footMesh.renderOrder = -1; root.add(footMesh);
+    // How far a boot goes in, in inches, where the snow is D in deep: all the way through the loose new snow, then
+    // a little into the settled pack below, and never to the ground.
+    function footSink(D) { if (D < 1) return 0; var L = Math.min(W.loose, D), base = D - L; return Math.min(D - 0.3, 20, 0.85 * L + Math.min(base, 2.5 + 0.05 * base)); }
+    // the snow's depth in inches at x, z under the three shapes, ignoring how the mesh thins toward the lot's edge
+    // (the terrain past it is just as white), or null where a building stands
+    function openDepth(x, z) { snowSite(site, siteNear, x, z, FQ); if (FQ.inB) return null; FQ.rim = 1; return SNOW_KEYS.map(function (s) { return snowDepth(FQ, s) * 12; }); }
+    // the ground mesh's height at x, z under shape k: its triangles, as groundSnowGeo() builds them, from its grid points
+    function meshY(x, z, k, nodes) {
+      var st = SNOW_STEP, fi = (x - SNOW_BOX.x0) / st, fj = (z - SNOW_BOX.z0) / st, i = Math.floor(fi), j = Math.floor(fj), u = fi - i, t = fj - j;
+      function at(a, b) {
+        var key = (i + a) + ',' + (j + b) + ',' + k;
+        if (nodes[key] === undefined) { var nx = SNOW_BOX.x0 + (i + a) * st, nz = SNOW_BOX.z0 + (j + b) * st; snowSite(site, siteNear, nx, nz, FQ); nodes[key] = groundH(nx, nz) + site.moundH(nx, nz) + snowDepth(FQ, SNOW_KEYS[k]); }
+        return nodes[key];
+      }
+      var A = at(0, 0), B = at(1, 0), C = at(0, 1), D = at(1, 1);
+      return u + t <= 1 ? A + (B - A) * u + (C - A) * t : D + (C - D) * (1 - u) + (B - D) * (1 - t);
+    }
+    // A foot down at x, z, heading yaw (toward +x at pi / 2), side 1 for the right foot and -1 for the left. No
+    // print on plowed gravel, against a wall or in summer, nor where the snow bends so sharply (the plow pile's lumps,
+    // the edge of the plow's cut) that the ground mesh would stand more than about 2.5 in above the card at any depth.
+    self.foot = function (x, z, yaw, side, run) {
+      if (!site || season !== 'winter') return false;
+      var w = snowMix(W.depth), D3 = openDepth(x, z);
+      if (!D3) return false;
+      var sink = footSink(w[0] * D3[0] + w[1] * D3[1] + w[2] * D3[2]) * (run ? 0.85 : 1), sy = Math.sin(yaw), cy = Math.cos(yaw), H = [[], [], []];
+      if (sink < 0.4) return false;
+      for (var c = 0; c < 4; c++) { // the card's corners, in the order the vertex shader blends them
+        var u = (c & 1 ? 4.75 : -4.75) / 12, l = (c & 2 ? 12.2 : -7.8) / 12, cx = x - cy * u + sy * l, cz = z + sy * u + cy * l, y = groundH(cx, cz) + site.moundH(cx, cz);
+        snowSite(site, siteNear, cx, cz, FQ);
+        if (FQ.inB) return false;
+        for (var k = 0; k < 3; k++) H[k][c] = y + snowDepth(FQ, SNOW_KEYS[k]);
+        FQ.rim = 1; if (w[0] * snowDepth(FQ, SNOW_KEYS[0]) + w[1] * snowDepth(FQ, SNOW_KEYS[1]) + w[2] * snowDepth(FQ, SNOW_KEYS[2]) < 0.05) return false; // the card would hang over gravel
+      }
+      var nodes = {};
+      for (var a = 0; a <= 1; a += 0.25) for (var b = 0; b <= 1; b += 0.125) {
+        var su = (-4.75 + 9.5 * a) / 12, sl = (-7.8 + 20 * b) / 12, px = x - cy * su + sy * sl, pz = z + sy * su + cy * sl;
+        for (k = 0; k < 3; k++) if (meshY(px, pz, k, nodes) - (H[k][0] * (1 - a) * (1 - b) + H[k][1] * a * (1 - b) + H[k][2] * (1 - a) * b + H[k][3] * a * b) > 0.2) return false;
+      }
+      var i = footN % FOOT_MAX;
+      FA.aFoot.setXYZW(i, x, z, yaw, side); FA.aD.setXYZW(i, D3[0], D3[1], D3[2], 0); FA.aS.setXYZW(i, sink, W.fallen, run ? 1 : 0, (footN * 0.618) % 1 * 10);
+      ['aH0', 'aH1', 'aH2'].forEach(function (a, k) { FA[a].setXYZW(i, H[k][0], H[k][1], H[k][2], H[k][3]); });
+      Object.keys(FA).forEach(function (a) { FA[a].needsUpdate = true; });
+      footN++; footGeo.instanceCount = Math.min(footN, FOOT_MAX);
+      return true;
+    };
 
     /* model-dependent pieces: roof snow, ground snow, grass */
     var model = { grass: [], groundSnow: null, roofSnow: null, mound: null }, site = null, siteNear = [];
@@ -14037,11 +14198,12 @@ var REAL = (function () {
       model.grass.forEach(function (m) { root.add(m); });
       setGrass(grassShare);
       site = S; siteNear = treeList.filter(function (t) { return t.x > SNOW_BOX.x0 - 10 && t.x < SNOW_BOX.x1 + 10 && t.z > SNOW_BOX.z0 - 10 && t.z < SNOW_BOX.z1 + 10; });
-      model.groundSnow = new T.Mesh(groundSnowGeo(T, S, siteNear, low ? 2 : 1), M.snow); model.groundSnow.receiveShadow = true; root.add(model.groundSnow);
+      model.groundSnow = new T.Mesh(groundSnowGeo(T, S, siteNear, SNOW_STEP), M.snow); model.groundSnow.receiveShadow = true; root.add(model.groundSnow);
       model.roofSnow = new T.Mesh(roofSnowGeo(T, R), M.snow); model.roofSnow.castShadow = true; model.roofSnow.receiveShadow = true; roofG.add(model.roofSnow);
       if (S.mound) { model.mound = new T.Mesh(moundGeo(T, S), M.terrain); model.mound.receiveShadow = true; root.add(model.mound); }
       if (R.o.found === 'crawl') hole.value.set(-15.33, -11.33, 15.33, 11.33); else hole.value.set(1, 1, -1, -1);
       setDepth(W.depth);
+      footN = 0; footGeo.instanceCount = 0; // a changed design moves the ground under them
       PU.uRoofs.value.forEach(function (u, i) { var r = S.roof[i]; if (r) u.set(r.x0, r.z0, r.x1, r.z1); else u.set(1, 1, -1, -1); });
       PU.uRoofY.value.set(R.G.roofTop(12) + 0.3, R.G.roofTop(13) - R.G.roofTop(12)); // plan Z = 12 is z = 0
     }
@@ -14235,6 +14397,7 @@ var REAL = (function () {
       var winter = season === 'winter', plain = e === 0 && !cutOn;
       plainShown = plain && !s.elev;
       if (model.groundSnow) model.groundSnow.visible = winter && plain;
+      footMesh.visible = winter && plain;
       if (model.roofSnow) roofG.visible = enabled && winter && s.snow && s.roof && plain && s.layers.roofing;
       model.grass.forEach(function (m) { m.visible = !winter && plain; });
       nearG.visible = !s.elev; farG.visible = !s.elev;
@@ -14259,22 +14422,23 @@ var REAL = (function () {
       if (o.wx === 'precip' && W.kind !== 'precip' && enabled && guard.ready && !guard.on && guard.step < STEPS.length) { guard.on = true; guard.dts = []; guard.skip = 30; }
       W.kind = o.wx; W.rate = clamp(o.rate, 0, RATE_MAX); W.lapse = o.lapse;
     };
-    self.depth = function (inches) { setDepth(inches); W.told = Math.round(W.depth); reflDirty(); };
+    self.depth = function (inches) { if (inches > W.depth) W.fallen += Math.min(inches, SNOW_IN.max) - W.depth; setDepth(inches); FU.uFallen.value = W.fallen; W.told = Math.round(W.depth); reflDirty(); };
     // The surface to stand on at x, z (snow, gravel or grass), and whether a building, a post or a trunk is in the
-    // way. The walk view moves over this.
+    // way, and in winter how far a boot sinks there (ft). The walk view moves over this.
     var Q = {}, AROUND = [[0, 0], [0.9, 0], [-0.9, 0], [0, 0.9], [0, -0.9]];
     self.ground = function (x, z) {
-      var y = groundH(x, z), blocked = false;
+      var y = groundH(x, z), blocked = false, sink = 0;
       if (site) {
         y += site.moundH(x, z);
         blocked = AROUND.some(function (o) { return site.blocked(x + o[0], z + o[1]) & 1; }) || treeList.some(function (t) { return Math.abs(x - t.x) < 1 && Math.abs(z - t.z) < 1; });
-        if (season === 'winter') { var w = snowMix(W.depth); snowSite(site, siteNear, x, z, Q); y += Math.max(0.05, w[0] * snowDepth(Q, SNOW_KEYS[0]) + w[1] * snowDepth(Q, SNOW_KEYS[1]) + w[2] * snowDepth(Q, SNOW_KEYS[2])); }
+        if (season === 'winter') { var w = snowMix(W.depth); snowSite(site, siteNear, x, z, Q); y += Math.max(0.05, w[0] * snowDepth(Q, SNOW_KEYS[0]) + w[1] * snowDepth(Q, SNOW_KEYS[1]) + w[2] * snowDepth(Q, SNOW_KEYS[2]));
+          if (!Q.inB) { Q.rim = 1; sink = footSink(12 * (w[0] * snowDepth(Q, SNOW_KEYS[0]) + w[1] * snowDepth(Q, SNOW_KEYS[1]) + w[2] * snowDepth(Q, SNOW_KEYS[2]))) / 12; } }
         else y += 0.05;
       }
-      return { y: y, blocked: blocked };
+      return { y: y, blocked: blocked, sink: sink };
     };
     self.bounds = { x0: SNOW_BOX.x0 + 10, x1: SNOW_BOX.x1 - 10, z0: SNOW_BOX.z0 + 10, z1: SNOW_BOX.z1 - 10 };
-    self.debug = function () { return { M: M, SU: SU, imp: imp, refl: refl, forestMap: forestMap, sky: skyBg, envGround: envGround, peaks: peaks, model: model, X: X, guard: guard, ratioCap: ratioCap, usePost: usePost, grassShare: grassShare, W: W, precip: precipG, flakes: flakes, drops: drops, precipShare: precipShare, treeSnow: treeSnow.value }; };
+    self.debug = function () { return { M: M, SU: SU, imp: imp, refl: refl, forestMap: forestMap, sky: skyBg, envGround: envGround, peaks: peaks, model: model, X: X, guard: guard, ratioCap: ratioCap, usePost: usePost, grassShare: grassShare, W: W, precip: precipG, flakes: flakes, drops: drops, precipShare: precipShare, treeSnow: treeSnow.value, foot: { n: footGeo.instanceCount, a: FA, mesh: footMesh, U: FU } }; };
     return self;
   }
 
@@ -14646,7 +14810,14 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
   // Walk: first person, at eye height on whatever the realistic view has on the ground, at a walking pace.
   // W A S D or the arrow keys move (Shift runs), a drag looks around, and on a touch screen the page's pad moves.
   // Buildings, posts and trunks stop you, and so does the edge of the lot's own trees.
-  var WALK = { eye: 5.5, fov: 62, pace: 4.6, run: 13 }, walk = null, keys = {}, pad = [0, 0], look = null;
+  // In snow a foot goes down every stride of ground actually covered, either side of the line you walk, toes the
+  // way you face; stopping brings the feet together. The eyes sink with the boots.
+  var WALK = { eye: 5.5, fov: 62, pace: 4.6, run: 13, stride: 2.4, runStride: 4.3, feet: 0.27 }, walk = null, keys = {}, pad = [0, 0], look = null;
+  function footDown(run) {
+    var s = walk.side, yaw = walk.yaw + Math.PI, rx = -Math.cos(yaw), rz = Math.sin(yaw);
+    walk.side = -s;
+    real.foot(walk.x + rx * s * WALK.feet, walk.z + rz * s * WALK.feet, yaw - s * 0.12, s, run); // a little toe-out
+  }
   function startWalk() {
     if (walk) return true;
     if (!st.real && !setReal(true)) return false;
@@ -14656,7 +14827,8 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
     var from = Math.hypot(camera.position.x, camera.position.z) > 20 ? camera.position.toArray() : viewPose('se').p;
     var a = Math.atan2(from[2], from[0]), r = Math.max(38, Math.min(75, Math.hypot(from[0], from[2]))), x, z;
     for (var i = 0; i < 30; i++, r += 3) { x = Math.cos(a) * r; z = Math.sin(a) * r; if (!real.ground(x, z).blocked) break; }
-    walk = { x: x, z: z, y: null, yaw: Math.atan2(x, z), pitch: 0.05, last: performance.now() };
+    walk = { x: x, z: z, y: null, yaw: Math.atan2(x, z), pitch: 0.05, last: performance.now(), side: 1, dist: 0, moving: false };
+    footDown(false); footDown(false); // standing there
     keys = {}; pad = [0, 0]; look = null;
     controls.enabled = false; camera.fov = WALK.fov; camera.updateProjectionMatrix();
     st.elev = false; st.roof = true;
@@ -14681,11 +14853,17 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
       var d = (keys.run ? WALK.run : WALK.pace) * dt, sy = Math.sin(walk.yaw), cy = Math.cos(walk.yaw), B = real.bounds;
       var nx = Math.max(B.x0, Math.min(B.x1, walk.x + (-sy * f + cy * sd) * d)), nz = Math.max(B.z0, Math.min(B.z1, walk.z + (-cy * f - sy * sd) * d));
       // one axis at a time, so you slide along a wall rather than stick to it
+      var ox = walk.x, oz = walk.z, stride = keys.run ? WALK.runStride : WALK.stride;
       if (!real.ground(nx, walk.z).blocked) walk.x = nx;
       if (!real.ground(walk.x, nz).blocked) walk.z = nz;
+      walk.dist += Math.hypot(walk.x - ox, walk.z - oz);
+      if (walk.dist >= stride) { walk.dist -= stride; walk.moving = true; footDown(!!keys.run); }
+    } else if (walk.moving) { // a short last step, then the other foot alongside
+      if (walk.dist > 0.35 * WALK.stride) footDown(false);
+      footDown(false); walk.dist = 0; walk.moving = false;
     }
     // the eyes follow the ground a little behind the feet, so a bank or a drift is a climb and not a jump
-    var y = real.ground(walk.x, walk.z).y + WALK.eye;
+    var g = real.ground(walk.x, walk.z), y = g.y - 0.85 * g.sink + WALK.eye;
     walk.y = walk.y === null ? y : walk.y + (y - walk.y) * (1 - Math.exp(-dt * 9));
     camera.position.set(walk.x, walk.y, walk.z); camera.rotation.set(walk.pitch, walk.yaw, 0, 'YXZ');
   }

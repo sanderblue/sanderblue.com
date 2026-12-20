@@ -1,7 +1,7 @@
 // Runs the built cabin page in headless Chrome and checks the 3D viewer's Realistic view: that the page opens
 // in it (and in the plain view with ?plain), that it leaves the plain view exactly as it was, swaps snow and
 // grass with the season, loads its textures once, draws without shader or console errors, that the snow depth,
-// the weather and the walk view do what their controls say, and that its frame-rate guard waits for the page
+// the weather and the walk view do what their controls say, that footprints land and fill in, and that its frame-rate guard waits for the page
 // to settle and steps down in order on desktop and phones.
 // Most checks open the page with ?plain, so they start from a page that never turned the Realistic view on.
 // Usage: npm run cabin:test   (run npm run cabin:build first; uses the installed Google Chrome, or CHROME_PATH)
@@ -264,7 +264,7 @@ try {
       realOn(); await frames(3); v.setDepth(40); var cam = v.debug().camera, R = real(), out = {};
       document.querySelector('[data-walk]').click(); await frames(4);
       out.on = { walking: v.walking(), chip: document.querySelector('[data-walk]').getAttribute('aria-pressed'), pad: document.getElementById('walkpad').hidden, fov: cam.fov };
-      var g = R.ground(cam.position.x, cam.position.z); out.eye = cam.position.y - g.y; out.snow = g.y; out.startBlocked = g.blocked;
+      var g = R.ground(cam.position.x, cam.position.z); out.eye = cam.position.y - (g.y - 0.85 * g.sink); out.sink = g.sink; out.snow = g.y; out.startBlocked = g.blocked;
       var d0 = Math.hypot(cam.position.x, cam.position.z); key('keydown', 'KeyW'); await wait(1000); key('keyup', 'KeyW'); await frames(2);
       out.walked = d0 - Math.hypot(cam.position.x, cam.position.z);
       // keep walking at the cabin: the wall stops it
@@ -277,12 +277,73 @@ try {
       return out;`);
     const p = [];
     if (JSON.stringify(r.on) !== JSON.stringify({ walking: true, chip: 'true', pad: false, fov: 62 })) p.push(`on: ${JSON.stringify(r.on)}`);
-    if (!near(r.eye, 5.5, 0.05) || !(r.snow > 1.5) || r.startBlocked) p.push(`eye ${r.eye} ft above snow ${r.snow} ft deep, start blocked: ${r.startBlocked}`);
+    if (!near(r.eye, 5.5, 0.05) || !(r.snow > 1.5) || r.startBlocked) p.push(`eye ${r.eye} ft above the boots in snow ${r.snow} ft deep, start blocked: ${r.startBlocked}`);
+    if (!(r.sink > 0.2 && r.sink < 0.6)) p.push(`boots sink ${r.sink} ft into 40 in of settled snow`);
     if (!(r.walked > 2 && r.walked < 6.5)) p.push(`a second of walking covered ${r.walked} ft, expected about 4.6`);
     if (r.stopped.blocked || r.stopped.inHouse) p.push(`walked through the wall: ${JSON.stringify(r.stopped)}`);
     if (JSON.stringify(r.off) !== JSON.stringify({ walking: false, chip: 'false', pad: true, outside: 'true' })) p.push(`after Esc: ${JSON.stringify(r.off)}`);
     if (!/ fov 40$/.test(r.back)) p.push(`the Outside view came back as ${r.back}`);
     if (r.plain) p.push('still walking in the plain view');
+    return p.join('; ');
+  });
+
+  await check('Footprints: a foot every stride, left and right in turn, toes the way you face, none on gravel or in summer', async () => {
+    await load();
+    const r = await run(`function key(type, code) { document.dispatchEvent(new KeyboardEvent(type, { code: code, bubbles: true })); }
+      realOn(); await frames(3); var R = real(), cam = v.debug().camera, out = {};
+      function prints() { var f = R.debug().foot, a = f.a, l = []; for (var i = 0; i < f.n; i++) l.push({ x: a.aFoot.getX(i), z: a.aFoot.getY(i), yaw: a.aFoot.getZ(i), side: a.aFoot.getW(i), sink: a.aS.getX(i) }); return l; }
+      v.walk(true); await frames(3); out.standing = prints().length;
+      var p0 = cam.position.clone(); key('keydown', 'KeyW'); await wait(2500); key('keyup', 'KeyW'); await frames(3);
+      out.walked = Math.hypot(cam.position.x - p0.x, cam.position.z - p0.z); out.camYaw = cam.rotation.y; out.list = prints();
+      // plowed gravel: the first open point near the house with nothing to sink into
+      var gravel = null; for (var x = -60; x < 60 && !gravel; x += 1) for (var z = -40; z < 40 && !gravel; z += 1) { var g = R.ground(x, z); if (!g.blocked && g.sink === 0) gravel = [x, z]; }
+      out.gravel = gravel ? R.foot(gravel[0], gravel[1], 0, 1, false) : 'none found'; out.wall = R.foot(0, 0, 0, 1, false);
+      season('summer'); out.summer = R.foot(p0.x, p0.z, 0, 1, false); out.summerShown = R.debug().foot.mesh.visible;
+      season('winter'); out.winterShown = R.debug().foot.mesh.visible;
+      return out;`);
+    const p = [], l = r.list, ang = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+    if (r.standing !== 2) p.push(`${r.standing} prints standing at the start, expected a pair`);
+    const strides = Math.floor(r.walked / 2.4);
+    if (!(l.length >= 2 + strides && l.length <= 2 + strides + 2)) p.push(`${l.length} prints after ${r.walked.toFixed(1)} ft`);
+    if (l.some((f, i) => i && f.side === l[i - 1].side)) p.push(`feet do not alternate: ${l.map((f) => f.side).join(' ')}`);
+    for (let i = 3; i < l.length - 2; i++) { const d = Math.hypot(l[i].x - l[i - 1].x, l[i].z - l[i - 1].z); if (!(d > 2.2 && d < 2.8)) p.push(`stride ${i}: ${d.toFixed(2)} ft`); }
+    if (l.some((f) => Math.abs(ang(f.yaw - (r.camYaw + Math.PI - f.side * 0.12))) > 0.01)) p.push('toes do not point the way the walker faces');
+    if (l.some((f) => !(f.sink > 2 && f.sink < 5))) p.push(`sinks in 16 in of settled snow: ${l.map((f) => f.sink.toFixed(1)).join(' ')}`);
+    if (r.gravel !== false || r.wall !== false || r.summer !== false) p.push(`a print on gravel: ${r.gravel}, in a wall: ${r.wall}, in summer: ${r.summer}`);
+    if (r.summerShown || !r.winterShown) p.push(`prints shown in summer: ${r.summerShown}, in winter: ${r.winterShown}`);
+    return p.join('; ');
+  });
+
+  await check('Footprints fill in as the snow falls, and fresh powder takes a boot deeper', async () => {
+    await load();
+    // how much the print changes the picture of it, seen from 3 ft straight above: the mean change of a pixel (0 to 255)
+    // over a square about 1 ft across, drawn with and without the prints. A slumped print can be lighter or darker.
+    const r = await run(`${FEED}
+      var D = v.debug(), gl = D.renderer.getContext(), x = 40, z = 30, out = {};
+      function seen() {
+        var c = D.camera.clone(), y = R.ground(x, z).y, sz = new THREE.Vector2(), m = R.debug().foot.mesh; D.renderer.getDrawingBufferSize(sz);
+        c.fov = 62; c.aspect = sz.x / sz.y; c.updateProjectionMatrix(); c.up.set(0, 0, -1); c.position.set(x, y + 3, z); c.lookAt(x, y, z); c.updateMatrixWorld();
+        var k = Math.round(sz.y / 4);
+        function grab() { D.renderer.render(D.scene, c); var px = new Uint8Array(4 * k * k); gl.readPixels(Math.round((sz.x - k) / 2), Math.round((sz.y - k) / 2), k, k, gl.RGBA, gl.UNSIGNED_BYTE, px); return px; }
+        var a = grab(); m.visible = false; var b = grab(), d = 0; m.visible = true;
+        for (var i = 0; i < k * k; i++) for (var j = 0; j < 3; j++) d += Math.abs(a[i * 4 + j] - b[i * 4 + j]);
+        return +(d / (3 * k * k)).toFixed(2);
+      }
+      out.made = R.foot(x, z, 0, 1, false); var a = R.debug().foot.a; out.sink = a.aS.getX(0); out.fresh = seen();
+      v.setWeather('precip', 3, 3600); var f0 = W().fallen;
+      secs(0.4); out.f1 = W().fallen - f0; out.soft = seen();
+      secs(1.6); out.f2 = W().fallen - f0; out.filled = seen();
+      out.deep = R.foot(x + 6, z, 0, -1, false) && a.aS.getX(1);
+      var f3 = W().fallen; v.setDepth(W().depth + 10); out.slider = W().fallen - f3;
+      return out;`);
+    const p = [];
+    if (!r.made || !(r.sink > 2 && r.sink < 5)) p.push(`print made: ${r.made}, ${r.sink} in deep`);
+    if (!(r.fresh > 4)) p.push(`a fresh print changes the picture by ${r.fresh} levels`);
+    if (!near(r.f1, 1.2, 0.01) || !near(r.f2, 6, 0.01)) p.push(`snow fallen ${r.f1}, ${r.f2} in, expected 1.2 and 6`);
+    if (!(r.soft < r.fresh && r.soft > 0.4)) p.push(`after 1.2 in of new snow it changes ${r.soft} levels (fresh ${r.fresh})`);
+    if (!(r.filled < 0.1)) p.push(`after 6 in it still changes ${r.filled} levels`);
+    if (!(r.deep > r.sink + 4)) p.push(`a boot goes ${r.deep} in into 6 in of fresh snow, against ${r.sink} before`);
+    if (!near(r.slider, 10, 0.01)) p.push(`adding 10 in with the slider counted ${r.slider} in as fallen`);
     return p.join('; ');
   });
 
@@ -381,6 +442,10 @@ try {
       const g = await run(guardRun);
       const gp = guardProblems(g, [(s) => s.step === 1 && s.grass === 0.5, (s) => s.step === 2 && s.ratio === 1, (s) => s.step === 3 && s.grass === 0.25]);
       if (gp) p.push(gp);
+      // the phone's footprint shader (fewer steps, no shading from the walls) compiles and draws
+      const f = await run(`realOn(); await frames(2); var R = real(); v.setDepth(16); var made = R.foot(40, 30, 0, 1, false); await frames(4);
+        return { made: made, max: R.debug().foot.a.aFoot.count, bad: v.debug().renderer.info.programs.filter(function (q) { return q.diagnostics && !q.diagnostics.runnable; }).length };`);
+      if (!f.made || f.max !== 400 || f.bad) p.push(`phone footprints: ${JSON.stringify(f)}`);
       return p.join('; ');
     } finally {
       await dt.send('Emulation.clearDeviceMetricsOverride');
