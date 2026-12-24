@@ -302,6 +302,10 @@ ul.plain { list-style: none; padding-left: 0; }
           </div>
           <label class="slider wide"><span id="rate-l">Snowfall</span><input type="range" id="rate" min="0.25" max="3" step="0.25" value="1" aria-label="How hard it snows or rains" disabled><output id="rate-out">None</output></label>
           <label class="slider wide"><span>On the ground</span><input type="range" id="depth" min="2" max="72" step="1" value="16" aria-label="Snow depth on the ground, inches"><output id="depth-out">16 in</output></label>
+          <div class="cutrow" id="plowrow">
+            <span class="mini">Driveway: <span id="drive-out">plowed</span></span>
+            <div class="seg"><button type="button" class="segbtn sm" id="plow" disabled>Plow it</button></div>
+          </div>
           <div class="cutrow">
             <span class="mini">Snow builds up</span>
             <div class="seg" role="group" aria-label="How fast the snow builds up">
@@ -13558,19 +13562,21 @@ var REAL = (function () {
   }
   function groundSnowGeo(T, S, near, step) {
     var x0 = SNOW_BOX.x0, z0 = SNOW_BOX.z0, nx = Math.round((SNOW_BOX.x1 - x0) / step) + 1, nz = Math.round((SNOW_BOX.z1 - z0) / step) + 1;
-    var sets = SNOW_KEYS.map(function () { return new Float32Array(nx * nz * 3); }), uv = new Float32Array(nx * nz * 2), inB = new Uint8Array(nx * nz), idx = [], q = {};
+    var sets = SNOW_KEYS.map(function () { return new Float32Array(nx * nz * 3); }), uv = new Float32Array(nx * nz * 2), inB = new Uint8Array(nx * nz), plow = new Float32Array(nx * nz), idx = [], q = {};
     for (var j = 0; j < nz; j++) for (var i = 0; i < nx; i++) {
       var x = x0 + i * step, z = z0 + j * step, k = j * nx + i, y = groundH(x, z) + S.moundH(x, z);
       snowSite(S, near, x, z, q); inB[k] = q.inB ? 1 : 0;
       for (var m = 0; m < sets.length; m++) { sets[m][k * 3] = x; sets[m][k * 3 + 1] = y + snowDepth(q, SNOW_KEYS[m]); sets[m][k * 3 + 2] = z; }
       uv[k * 2] = x / 6.5; uv[k * 2 + 1] = z / 6.5;
+      if (!q.inB && q.np === 0) plow[k] = 1; // aPlow: on plowed gravel
     }
     for (j = 0; j < nz - 1; j++) for (i = 0; i < nx - 1; i++) {
       var a = j * nx + i, b = a + 1, c = a + nx, d = c + 1;
       if (inB[a] && inB[b] && inB[c] && inB[d]) continue;
       idx.push(a, c, b, b, c, d);
     }
-    return morphGeo(T, sets, uv, idx);
+    var g = morphGeo(T, sets, uv, idx); g.setAttribute('aPlow', new T.BufferAttribute(plow, 1));
+    return g;
   }
 
   /* ---------- post pass: ambient occlusion, filmic tone, a light grade ---------- */
@@ -13707,16 +13713,17 @@ var REAL = (function () {
   // three shapes, so a print is never deeper than the snow it is in.
   var FOOT_RIM = 'min( 0.8, 0.1 + 0.11 * s ) * exp( -h / 0.9 )';
   var FOOT_V = [
-    ['#include <common>', '$\nattribute vec4 aFoot;\nattribute vec4 aH0;\nattribute vec4 aH1;\nattribute vec4 aH2;\nattribute vec4 aD;\nattribute vec4 aS;\nuniform vec3 uMix;\nuniform float uFallen;\nvarying vec2 vL;\nvarying vec4 vP;\nvarying vec3 vTu;\nvarying vec3 vTv;\nvarying vec3 vN;\nvarying float vSide;\nvarying float vTop;'],
+    ['#include <common>', '$\nattribute vec4 aFoot;\nattribute vec4 aH0;\nattribute vec4 aH1;\nattribute vec4 aH2;\nattribute vec4 aD;\nattribute vec4 aS;\nuniform vec3 uMix;\nuniform float uFallen;\nuniform float uPlow;\nvarying vec2 vL;\nvarying vec4 vP;\nvarying vec3 vTu;\nvarying vec3 vTv;\nvarying vec3 vN;\nvarying float vSide;\nvarying float vTop;'],
     ['#include <beginnormal_vertex>', 'vec3 objectNormal = vec3( 0.0, 1.0, 0.0 );'],
     ['#include <begin_vertex>', [
       'vec4 cm = vec4( ( 1.0 - uv.x ) * ( 1.0 - uv.y ), uv.x * ( 1.0 - uv.y ), ( 1.0 - uv.x ) * uv.y, uv.x * uv.y );',
       'float sy = sin( aFoot.z ), cy = cos( aFoot.z );',
       'vec2 l = vec2( mix( - FOOT_W, FOOT_W, uv.x ), mix( FOOT_B, FOOT_F, uv.y ) ); vSide = aFoot.w;',
-      'float s = max( min( aS.x, dot( uMix, aD.xyz ) - 0.3 ), 0.0 ), h = max( uFallen - aS.y, 0.0 );',
+      // aD.w = 1 for a print on the plowed drive: its snow is uPlow deep, on top of the gravel (aH)
+      'float s = max( min( aS.x, ( aD.w > 0.5 ? 12.0 * uPlow : dot( uMix, aD.xyz ) ) - 0.3 ), 0.0 ), h = max( uFallen - aS.y, 0.0 );',
       'vP = vec4( s, h, aS.z, aS.w ); vTop = 1.45 * ' + FOOT_RIM + ' + 0.06;',
       // the card's slope across and along the foot, from its corners, so the print lies in the snow's surface at its true size
-      'vec4 hc = uMix.x * aH0 + uMix.y * aH1 + uMix.z * aH2;',
+      'vec4 hc = uMix.x * aH0 + uMix.y * aH1 + uMix.z * aH2 + aD.w * uPlow;',
       'float su = 6.0 * ( hc.y - hc.x + hc.w - hc.z ) / ( 2.0 * FOOT_W ), sv = 6.0 * ( hc.z - hc.x + hc.w - hc.y ) / ( FOOT_F - FOOT_B );',
       'vTu = normalize( vec3( - cy, su, sy ) ); vN = normalize( cross( vTu, vec3( sy, sv, cy ) ) ); vTv = cross( vN, vTu );',
       'vL = l * vec2( sqrt( 1.0 + su * su ), sqrt( 1.0 + sv * sv ) );',
@@ -13833,7 +13840,12 @@ var REAL = (function () {
     var SPARKLE = ['#include <lights_fragment_begin>', '$\n#if NUM_DIR_LIGHTS > 0\n{ vec3 cell = floor( vRW * 22.0 ); float r = rHash( cell ); vec3 rn = normalize( vec3( rHash( cell + 1.7 ), rHash( cell + 3.1 ) + 0.6, rHash( cell + 5.3 ) ) - vec3( 0.5, 0.5, 0.5 ) );\n vec3 vd = normalize( cameraPosition - vRW ); float g = pow( max( dot( reflect( -uSunDir, rn ), vd ), 0.0 ), 260.0 ) * step( 0.9, r );\n reflectedLight.directSpecular += directLight.color * ( g * 2.6 * uSpark * ( 1.0 - smoothstep( 25.0, 110.0, length( cameraPosition - vRW ) ) ) ); }\n#endif'];
     var SPARKLE_U = ['#include <common>', '$\nuniform vec3 uSunDir;\nuniform float uSpark;'];
     M.snow = new T.MeshStandardMaterial({ roughness: 0.8 }); M.snow.color.setRGB(SNOW_RGB[0], SNOW_RGB[1], SNOW_RGB[2]);
-    patch(M.snow, 'snow', { uSunDir: sunDir, uSpark: { value: 1 }, uForest: forestU, uForestS: forestS }, [WORLD_V, WORLD_V2], [WORLD_F, SPARKLE_U, SPARKLE, [FOREST_F[0], FOREST_F[1].replace('uniform vec3 uSunDir;\n', '')], SHADOW('0.0'), HAZE]);
+    // uPlow: ft of new snow on the plowed gravel. The shapes leave the snow there 0.14 ft under the ground and the
+    // gravel's top is 0.03 over it; the gravel itself whitens in patches under the first half inch (GRAVEL_F), then
+    // this snow rises out of it.
+    var plowU = { value: 0 }, PLOW_V = [['#include <common>', '$\nattribute float aPlow;\nuniform float uPlow;'],
+      ['#include <morphtarget_vertex>', '$\nif ( uPlow > 0.04 ) transformed.y += aPlow * ( 0.17 + uPlow );']];
+    patch(M.snow, 'snow', { uSunDir: sunDir, uSpark: { value: 1 }, uForest: forestU, uForestS: forestS, uPlow: plowU }, [WORLD_V, WORLD_V2].concat(PLOW_V), [WORLD_F, SPARKLE_U, SPARKLE, [FOREST_F[0], FOREST_F[1].replace('uniform vec3 uSunDir;\n', '')], SHADOW('0.0'), HAZE]);
     var tile = { value: 1 }, hole = { value: new T.Vector4(1, 1, -1, -1) };
     patch(M.terrain, 'terrain', { uTile: tile, uHole: hole, uSunDir: sunDir, uSpark: spark, uVCol: vcol, uForest: forestU, uForestS: forestS }, [WORLD_V, WORLD_V2], [WORLD_F, SPARKLE_U, SPARKLE,
       [FOREST_F[0], FOREST_F[1].replace('uniform vec3 uSunDir;\n', '')], SHADOW('0.0'), HAZE,
@@ -14058,8 +14070,9 @@ var REAL = (function () {
     // how many times faster than life the snow builds up; depth is inches in the open. cover and fall follow the
     // kind and rate over a second or two; fresh is new snow still on the branches. fallen counts every inch that
     // has fallen (or been added with the slider), so footprints know how much has fallen into them; loose is the
-    // new snow not yet settled, which a boot sinks through.
-    var RATE_MAX = 3, W = { kind: 'clear', rate: 1, lapse: 360, depth: SNOW_IN.ref, cover: 0, fall: 0, fresh: 0, last: 0, told: SNOW_IN.ref, fallen: 0, loose: 0 };
+    // new snow not yet settled, which a boot sinks through. drive is the inches fallen on the plowed gravel since
+    // it was last plowed (only falling snow, not the slider), never more than the depth in the open.
+    var RATE_MAX = 3, W = { kind: 'clear', rate: 1, lapse: 360, depth: SNOW_IN.ref, cover: 0, fall: 0, fresh: 0, last: 0, told: SNOW_IN.ref, fallen: 0, loose: 0, drive: 0, toldD: 0 };
     var PN = low ? 8000 : 26000, precipShare = 1, precipG = new T.Group(), db = new T.Vector2(); precipG.visible = false; root.add(precipG);
     var PU = { uTime: time, uPx: { value: 1000 }, uMin: { value: 2 }, uLight: { value: new T.Color(1, 1, 1) }, uRoofs: { value: [0, 1, 2, 3].map(function () { return new T.Vector4(1, 1, -1, -1); }) }, uRoofY: { value: new T.Vector2(0, 0) } };
     function precipGeo(per) { // per: vertices each, 1 for a flake and 2 for a raindrop's line
@@ -14084,7 +14097,14 @@ var REAL = (function () {
       var w = snowMix(W.depth);
       [model.groundSnow, model.roofSnow].forEach(function (m) { if (m) { m.morphTargetInfluences[0] = w[1]; m.morphTargetInfluences[1] = w[2]; } });
       FU.uMix.value.fromArray(w);
+      plowU.value = season === 'winter' ? Math.min(W.drive, W.depth) / 12 : 0;
       loadTrees();
+    }
+    // tells the page the depth and the drive's new snow, in whole inches, when either changes
+    function tell() {
+      var r = Math.round(W.depth), d = Math.round(Math.min(W.drive, W.depth));
+      if (r === W.told && d === W.toldD) return false;
+      W.told = r; W.toldD = d; if (v.onDepth) v.onDepth(r, d); return true;
     }
     function ease(key, to, k) { if (W[key] === to) return false; W[key] += (to - W[key]) * k; if (Math.abs(to - W[key]) < 0.004) W[key] = to; return true; }
     function stepWeather(dt, camera) {
@@ -14093,10 +14113,9 @@ var REAL = (function () {
       if (winter && precip) {
         var add = W.rate * dt / 3600 * W.lapse; // inches
         W.fresh = Math.min(1, W.fresh + add / 6); // six inches of new snow loads the branches fully
-        W.fallen += add; W.loose += add;
+        W.fallen += add; W.loose += add; W.drive = Math.min(W.drive + add, SNOW_IN.max);
         setDepth(W.depth + add);
-        var r = Math.round(W.depth);
-        if (r !== W.told) { W.told = r; if (v.onDepth) v.onDepth(r); if (r % 6 === 0) reflDirty(); }
+        if (tell() && W.told % 6 === 0) reflDirty();
       } else if (W.fresh > 0) { W.fresh = Math.max(0, W.fresh - dt * W.lapse / 3600 / 12); loadTrees(); } // and they shed it over half a day
       W.loose = Math.min(W.loose, W.depth) * Math.exp(-dt * W.lapse / 3600 / 30); // new snow settles over a day or so
       FU.uFallen.value = W.fallen;
@@ -14121,7 +14140,7 @@ var REAL = (function () {
 
     /* footprints (see FOOT_V): the walk view puts a foot down every stride */
     var FOOT_MAX = low ? 400 : 1200, footN = 0, FQ = {}, SNOW_STEP = low ? 2 : 1; // SNOW_STEP: the ground snow mesh's grid, ft
-    var FU = { uMix: { value: new T.Vector3(0, 1, 0) }, uFallen: { value: 0 }, uSunDir: sunDir, uSpark: { value: 1 }, uForest: forestU, uForestS: forestS };
+    var FU = { uMix: { value: new T.Vector3(0, 1, 0) }, uFallen: { value: 0 }, uPlow: plowU, uSunDir: sunDir, uSpark: { value: 1 }, uForest: forestU, uForestS: forestS };
     var footGeo = new T.InstancedBufferGeometry(), card = new T.PlaneGeometry(1, 1), FA = {};
     footGeo.index = card.index; footGeo.setAttribute('position', card.attributes.position); footGeo.setAttribute('uv', card.attributes.uv);
     ['aFoot', 'aH0', 'aH1', 'aH2', 'aD', 'aS'].forEach(function (k) { FA[k] = new T.InstancedBufferAttribute(new Float32Array(FOOT_MAX * 4), 4).setUsage(T.DynamicDrawUsage); footGeo.setAttribute(k, FA[k]); });
@@ -14154,9 +14173,19 @@ var REAL = (function () {
     // the edge of the plow's cut) that the ground mesh would stand more than about 2.5 in above the card at any depth.
     self.foot = function (x, z, yaw, side, run) {
       if (!site || season !== 'winter') return false;
-      var w = snowMix(W.depth), D3 = openDepth(x, z);
+      var w = snowMix(W.depth), D3 = openDepth(x, z), sy = Math.sin(yaw), cy = Math.cos(yaw), st = SNOW_STEP;
       if (!D3) return false;
-      var sink = footSink(w[0] * D3[0] + w[1] * D3[1] + w[2] * D3[2]) * (run ? 0.85 : 1), sy = Math.sin(yaw), cy = Math.cos(yaw), H = [[], [], []];
+      // On the drive's new snow: every corner a grid step inside the gravel, where that snow is flat
+      var drive = [0, 1, 2, 3].every(function (c) {
+        var u = (c & 1 ? 4.75 : -4.75) / 12, l = (c & 2 ? 12.2 : -7.8) / 12, cx = x - cy * u + sy * l, cz = z + sy * u + cy * l;
+        return [[0, 0], [st, 0], [-st, 0], [0, st], [0, -st]].every(function (o) { return nearest(site.plow, cx + o[0], cz + o[1]).d === 0; });
+      });
+      if (drive) {
+        var ds = footSink(12 * plowU.value) * (run ? 0.85 : 1), gy = groundH(x, z) + site.moundH(x, z) + 0.03;
+        if (ds < 0.4) return false;
+        return put(x, z, yaw, side, run, ds, [0, 0, 0, 1], [0, 1, 2].map(function () { return [gy, gy, gy, gy]; }));
+      }
+      var sink = footSink(w[0] * D3[0] + w[1] * D3[1] + w[2] * D3[2]) * (run ? 0.85 : 1), H = [[], [], []];
       if (sink < 0.4) return false;
       for (var c = 0; c < 4; c++) { // the card's corners, in the order the vertex shader blends them
         var u = (c & 1 ? 4.75 : -4.75) / 12, l = (c & 2 ? 12.2 : -7.8) / 12, cx = x - cy * u + sy * l, cz = z + sy * u + cy * l, y = groundH(cx, cz) + site.moundH(cx, cz);
@@ -14170,13 +14199,16 @@ var REAL = (function () {
         var su = (-4.75 + 9.5 * a) / 12, sl = (-7.8 + 20 * b) / 12, px = x - cy * su + sy * sl, pz = z + sy * su + cy * sl;
         for (k = 0; k < 3; k++) if (meshY(px, pz, k, nodes) - (H[k][0] * (1 - a) * (1 - b) + H[k][1] * a * (1 - b) + H[k][2] * (1 - a) * b + H[k][3] * a * b) > 0.2) return false;
       }
+      return put(x, z, yaw, side, run, sink, D3.concat(0), H);
+    };
+    function put(x, z, yaw, side, run, sink, D4, H) {
       var i = footN % FOOT_MAX;
-      FA.aFoot.setXYZW(i, x, z, yaw, side); FA.aD.setXYZW(i, D3[0], D3[1], D3[2], 0); FA.aS.setXYZW(i, sink, W.fallen, run ? 1 : 0, (footN * 0.618) % 1 * 10);
+      FA.aFoot.setXYZW(i, x, z, yaw, side); FA.aD.setXYZW(i, D4[0], D4[1], D4[2], D4[3]); FA.aS.setXYZW(i, sink, W.fallen, run ? 1 : 0, (footN * 0.618) % 1 * 10);
       ['aH0', 'aH1', 'aH2'].forEach(function (a, k) { FA[a].setXYZW(i, H[k][0], H[k][1], H[k][2], H[k][3]); });
       Object.keys(FA).forEach(function (a) { FA[a].needsUpdate = true; });
       footN++; footGeo.instanceCount = Math.min(footN, FOOT_MAX);
       return true;
-    };
+    }
 
     /* model-dependent pieces: roof snow, ground snow, grass */
     var model = { grass: [], groundSnow: null, roofSnow: null, mound: null }, site = null, siteNear = [];
@@ -14199,7 +14231,8 @@ var REAL = (function () {
       setGrass(grassShare);
       site = S; siteNear = treeList.filter(function (t) { return t.x > SNOW_BOX.x0 - 10 && t.x < SNOW_BOX.x1 + 10 && t.z > SNOW_BOX.z0 - 10 && t.z < SNOW_BOX.z1 + 10; });
       model.groundSnow = new T.Mesh(groundSnowGeo(T, S, siteNear, SNOW_STEP), M.snow); model.groundSnow.receiveShadow = true; root.add(model.groundSnow);
-      model.roofSnow = new T.Mesh(roofSnowGeo(T, R), M.snow); model.roofSnow.castShadow = true; model.roofSnow.receiveShadow = true; roofG.add(model.roofSnow);
+      var rg = roofSnowGeo(T, R); rg.setAttribute('aPlow', new T.BufferAttribute(new Float32Array(rg.attributes.position.count), 1));
+      model.roofSnow = new T.Mesh(rg, M.snow); model.roofSnow.castShadow = true; model.roofSnow.receiveShadow = true; roofG.add(model.roofSnow);
       if (S.mound) { model.mound = new T.Mesh(moundGeo(T, S), M.terrain); model.mound.receiveShadow = true; root.add(model.mound); }
       if (R.o.found === 'crawl') hole.value.set(-15.33, -11.33, 15.33, 11.33); else hole.value.set(1, 1, -1, -1);
       setDepth(W.depth);
@@ -14220,8 +14253,8 @@ var REAL = (function () {
     // its x0, center z and x1, and w = 1 when there is one), so it doesn't read as poured concrete
     var driveU = { value: new T.Vector4(0, 0, 0, 0) };
     var GRAVEL_F = TRI_F().map(function (e) {
-      return e[0] !== '#include <map_fragment>' ? e : [e[0], '#ifdef USE_MAP\n{ vec4 g = tri( map ); float n1 = rNoise( vRW.xz / 7.0 ), n2 = rNoise( vRW.xz / 1.7 + 3.0 );\n g.rgb *= 0.6 + 0.6 * n1 + 0.2 * ( n2 - 0.5 ); g.rgb *= mix( vec3( 0.95, 0.97, 1.0 ), vec3( 1.14, 1.0, 0.8 ), smoothstep( 0.35, 0.8, n1 ) );\n if ( uDrive.w > 0.5 && vRW.x > uDrive.x && vRW.x < uDrive.z ) { float dz = abs( abs( vRW.z - uDrive.y ) - 2.6 ); g.rgb *= 1.0 - 0.36 * exp( -dz * dz / 0.55 ) * ( 0.7 + 0.3 * n2 ); }\n diffuseColor *= g; }\n#endif'];
-    }).concat([['#include <common>', '$\nuniform vec4 uDrive;']]);
+      return e[0] !== '#include <map_fragment>' ? e : [e[0], '#ifdef USE_MAP\n{ vec4 g = tri( map ); float n1 = rNoise( vRW.xz / 7.0 ), n2 = rNoise( vRW.xz / 1.7 + 3.0 );\n g.rgb *= 0.6 + 0.6 * n1 + 0.2 * ( n2 - 0.5 ); g.rgb *= mix( vec3( 0.95, 0.97, 1.0 ), vec3( 1.14, 1.0, 0.8 ), smoothstep( 0.35, 0.8, n1 ) );\n if ( uDrive.w > 0.5 && vRW.x > uDrive.x && vRW.x < uDrive.z ) { float dz = abs( abs( vRW.z - uDrive.y ) - 2.6 ); g.rgb *= 1.0 - 0.36 * exp( -dz * dz / 0.55 ) * ( 0.7 + 0.3 * n2 ); }\n diffuseColor *= g;\n if ( uPlow > 0.0 ) { float n = 0.65 * rNoise( vRW.xz * 1.1 ) + 0.35 * rNoise( vRW.xz * 4.3 + 7.0 ); diffuseColor.rgb = mix( diffuseColor.rgb, vec3( ' + SNOW_RGB.join(', ') + ' ), smoothstep( n - 0.08, n + 0.08, uPlow / 0.04 * 1.25 - 0.15 ) ); } }\n#endif'];
+    }).concat([['#include <common>', '$\nuniform vec4 uDrive;\nuniform float uPlow;']]);
     var INSIDE = /^(int|fix|furn|floor|wallf|insul|plumb|elec)$/;
     var hidden = [], glass = [], daylight = 1;
     // outside glass reflects less as the light goes, so a lit room shows through at dusk
@@ -14263,7 +14296,7 @@ var REAL = (function () {
           else if (n === 'glass') { m.color.setRGB(0.1, 0.13, 0.15); m.opacity = 0.6; if (m.userData.baseO !== undefined) m.userData.baseO = 0.6; m.roughness = 0.02; m.metalness = 0.5; if (!inside) glass.push(m); }
           if (refl && !inside && (n === 'glass' || n === 'seam' || n === 'dark' || n === 'black')) { reflMats.push(m); if (reflOn()) m.envMap = refl.rt.texture; }
           if ((n === 'cedar' || n === 'lvl' || n === 'wood' || n === 'pt') && TX) { m.map = TX.planks.color; m.roughnessMap = TX.planks.rough; if (n === 'cedar') m.color.setRGB(0.82, 0.55, 0.38); else if (n === 'pt') m.color.setRGB(0.62, 0.6, 0.45); else m.color.setRGB(0.9, 0.7, 0.5); m.roughness = 1; patch(m, 'tri-wood', { uTri: { value: 1 / 3.28 } }, TRI_V, TRI_F()); }
-          else if (n === 'gravel' && TX) { m.map = TX.gravel.color; m.roughnessMap = TX.gravel.rough; m.color.setRGB(0.24, 0.22, 0.19); m.roughness = 1; patch(m, 'tri-gravel', { uTri: { value: 1 / 6.5 }, uDrive: driveU }, TRI_V, GRAVEL_F); }
+          else if (n === 'gravel' && TX) { m.map = TX.gravel.color; m.roughnessMap = TX.gravel.rough; m.color.setRGB(0.24, 0.22, 0.19); m.roughness = 1; patch(m, 'tri-gravel', { uTri: { value: 1 / 6.5 }, uDrive: driveU, uPlow: plowU }, TRI_V, GRAVEL_F); }
           m.needsUpdate = true;
         });
       });
@@ -14294,7 +14327,7 @@ var REAL = (function () {
     var terrainBase = new T.Color(), lastSun = null;
     function relight() { if (lastSun) self.sun(lastSun[0], lastSun[1]); }
     function setSeason(s, force) {
-      if (s === season && !force) return; season = s;
+      if (s === season && !force) return; season = s; setDepth(W.depth);
       var sum = s === 'summer';
       snowOn.value = sum ? 0 : 1;
       if (TX) {
@@ -14422,17 +14455,25 @@ var REAL = (function () {
       if (o.wx === 'precip' && W.kind !== 'precip' && enabled && guard.ready && !guard.on && guard.step < STEPS.length) { guard.on = true; guard.dts = []; guard.skip = 30; }
       W.kind = o.wx; W.rate = clamp(o.rate, 0, RATE_MAX); W.lapse = o.lapse;
     };
-    self.depth = function (inches) { if (inches > W.depth) W.fallen += Math.min(inches, SNOW_IN.max) - W.depth; setDepth(inches); FU.uFallen.value = W.fallen; W.told = Math.round(W.depth); reflDirty(); };
+    self.depth = function (inches) { if (inches > W.depth) W.fallen += Math.min(inches, SNOW_IN.max) - W.depth; setDepth(inches); FU.uFallen.value = W.fallen; tell(); reflDirty(); };
+    // the plow clears the drive, parking pad and walk down to the gravel (and the prints on them with it)
+    self.plow = function () {
+      W.drive = 0; setDepth(W.depth); tell(); reflDirty();
+      for (var i = 0; i < footGeo.instanceCount; i++) if (FA.aD.getW(i) > 0.5) FA.aS.setX(i, 0);
+      FA.aS.needsUpdate = true;
+    };
     // The surface to stand on at x, z (snow, gravel or grass), and whether a building, a post or a trunk is in the
-    // way, and in winter how far a boot sinks there (ft). The walk view moves over this.
+    // way, and in winter how far a boot sinks there (ft). On the plowed gravel that is the new snow since the plow. The walk view moves over this.
     var Q = {}, AROUND = [[0, 0], [0.9, 0], [-0.9, 0], [0, 0.9], [0, -0.9]];
     self.ground = function (x, z) {
       var y = groundH(x, z), blocked = false, sink = 0;
       if (site) {
         y += site.moundH(x, z);
         blocked = AROUND.some(function (o) { return site.blocked(x + o[0], z + o[1]) & 1; }) || treeList.some(function (t) { return Math.abs(x - t.x) < 1 && Math.abs(z - t.z) < 1; });
-        if (season === 'winter') { var w = snowMix(W.depth); snowSite(site, siteNear, x, z, Q); y += Math.max(0.05, w[0] * snowDepth(Q, SNOW_KEYS[0]) + w[1] * snowDepth(Q, SNOW_KEYS[1]) + w[2] * snowDepth(Q, SNOW_KEYS[2]));
-          if (!Q.inB) { Q.rim = 1; sink = footSink(12 * (w[0] * snowDepth(Q, SNOW_KEYS[0]) + w[1] * snowDepth(Q, SNOW_KEYS[1]) + w[2] * snowDepth(Q, SNOW_KEYS[2]))) / 12; } }
+        if (season === 'winter') { var w = snowMix(W.depth); snowSite(site, siteNear, x, z, Q);
+          if (!Q.inB && Q.np === 0) { y += 0.05 + plowU.value; sink = footSink(12 * plowU.value) / 12; } // the drive's new snow, on the gravel
+          else { y += Math.max(0.05, w[0] * snowDepth(Q, SNOW_KEYS[0]) + w[1] * snowDepth(Q, SNOW_KEYS[1]) + w[2] * snowDepth(Q, SNOW_KEYS[2]));
+            if (!Q.inB) { Q.rim = 1; sink = footSink(12 * (w[0] * snowDepth(Q, SNOW_KEYS[0]) + w[1] * snowDepth(Q, SNOW_KEYS[1]) + w[2] * snowDepth(Q, SNOW_KEYS[2]))) / 12; } } }
         else y += 0.05;
       }
       return { y: y, blocked: blocked, sink: sink };
@@ -14470,7 +14511,7 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
   var st = { roof: true, snow: false, see: false, dims: false, season: 'winter', hour: 12, explode: 0, cut: null, cutPos: 0, sel: null, room: null, hover: null, elev: false, real: false, layers: {},
     // weather, in the realistic view: wx is clear, overcast or precip (snow in winter, rain in summer); rate is inches
     // of snow an hour; depth is inches on the ground; lapse is how many times faster than life it builds up
-    wx: 'clear', rate: 1, depth: 16, lapse: 360 };
+    wx: 'clear', rate: 1, depth: 16, lapse: 360, drive: 0 };
   ['found', 'floor', 'wallf', 'roof', 'sheath', 'insul', 'plumb', 'elec'].forEach(function (k) { st.layers[k] = false; });
   layerIds.forEach(function (k) { if (st.layers[k] === undefined) st.layers[k] = true; });
   // the starting layers are the finished cabin; a flyby shows that look whatever the viewer is set to
@@ -14569,7 +14610,7 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
     on = !!on;
     if (on && !real) {
       try { real = REAL.create(T, { renderer: renderer, scene: scene, camera: camera, sun: sun, hemi: hemi, fog: fog, MAT: MAT, setPixelRatio: setPixelRatio, refresh: function () { apply(true); },
-        onDepth: function (d) { st.depth = d; if (cb.onDepth) cb.onDepth(d); } }); }
+        onDepth: function (d, drive) { st.depth = d; st.drive = drive; if (cb.onDepth) cb.onDepth(d, drive); } }); }
       catch (err) { console.error('realistic view failed', err && err.stack || err); real = null; return false; }
     }
     if (!real) return false;
@@ -14977,6 +15018,7 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
     walkPad: function (x, y) { pad = [x, y]; },
     setWeather: function (wx, rate, lapse) { st.wx = wx; if (rate != null) st.rate = rate; if (lapse != null) st.lapse = lapse; if (real) real.weather(st); },
     setDepth: function (inches) { st.depth = inches; if (real) real.depth(inches); },
+    plow: function () { if (real) real.plow(); },
     shot: function () { draw(); return canvas.toDataURL('image/png'); },
     shotAt: function (name, w, h) {
       var keep = { p: camera.position.clone(), t: controls.target.clone(), fov: camera.fov, a: camera.aspect, roof: st.roof, elev: st.elev };
@@ -16969,6 +17011,7 @@ var APP = (function () {
     $('rate').disabled = !precip; $('rate').value = st.rate;
     $('rate-out').textContent = !precip ? 'None' : winter ? st.rate + ' in/hr' : st.rate < 1 ? 'Light' : st.rate < 2 ? 'Steady' : 'Heavy';
     $('depth').disabled = !winter; $('depth').value = st.depth; $('depth-out').textContent = winter ? st.depth + ' in' : 'None';
+    $('plowrow').hidden = !winter; $('plow').disabled = !(st.drive >= 1); $('drive-out').textContent = st.drive >= 1 ? st.drive + ' in of new snow' : 'plowed';
     document.querySelectorAll('[data-lapse]').forEach(function (b) { b.disabled = !(winter && precip); b.setAttribute('aria-pressed', String(+b.dataset.lapse === st.lapse)); });
   }
   function setWeather(wx) {
@@ -17167,13 +17210,14 @@ var APP = (function () {
         onState: syncToggles,
         onFlyby: flybyState,
         onWalk: walkState,
-        onDepth: function (d) { $('depth').value = d; $('depth-out').textContent = d + ' in'; } // snow building up moves the slider
+        onDepth: function () { syncWeather(); } // snow building up moves the slider and fills the drive
       });
       $('flyby').hidden = false;
       syncToggles(); sunText(); renderLayers();
       $('hour').addEventListener('input', function () { A.viewer.state.hour = parseFloat(this.value); sunText(); });
       $('explode').addEventListener('input', function () { A.viewer.setExplode(this.value / 100); $('explode-out').textContent = this.value + '%'; });
       $('cutpos').addEventListener('input', function () { A.viewer.setCut(A.viewer.state.cut, parseFloat(this.value)); });
+      $('plow').addEventListener('click', function () { A.viewer.plow(); });
       $('rate').addEventListener('input', function () { A.viewer.setWeather(A.viewer.state.wx, parseFloat(this.value)); syncWeather(); });
       $('depth').addEventListener('input', function () {
         A.viewer.setDepth(parseFloat(this.value));

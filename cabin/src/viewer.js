@@ -24,7 +24,7 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
   var st = { roof: true, snow: false, see: false, dims: false, season: 'winter', hour: 12, explode: 0, cut: null, cutPos: 0, sel: null, room: null, hover: null, elev: false, real: false, layers: {},
     // weather, in the realistic view: wx is clear, overcast or precip (snow in winter, rain in summer); rate is inches
     // of snow an hour; depth is inches on the ground; lapse is how many times faster than life it builds up
-    wx: 'clear', rate: 1, depth: 16, lapse: 360 };
+    wx: 'clear', rate: 1, depth: 16, lapse: 360, drive: 0 };
   ['found', 'floor', 'wallf', 'roof', 'sheath', 'insul', 'plumb', 'elec'].forEach(function (k) { st.layers[k] = false; });
   layerIds.forEach(function (k) { if (st.layers[k] === undefined) st.layers[k] = true; });
   // the starting layers are the finished cabin; a flyby shows that look whatever the viewer is set to
@@ -123,7 +123,7 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
     on = !!on;
     if (on && !real) {
       try { real = REAL.create(T, { renderer: renderer, scene: scene, camera: camera, sun: sun, hemi: hemi, fog: fog, MAT: MAT, setPixelRatio: setPixelRatio, refresh: function () { apply(true); },
-        onDepth: function (d) { st.depth = d; if (cb.onDepth) cb.onDepth(d); } }); }
+        onDepth: function (d, drive) { st.depth = d; st.drive = drive; if (cb.onDepth) cb.onDepth(d, drive); } }); }
       catch (err) { console.error('realistic view failed', err && err.stack || err); real = null; return false; }
     }
     if (!real) return false;
@@ -531,6 +531,7 @@ function startViewer(host, canvas, labelLayer, R0, cb) {
     walkPad: function (x, y) { pad = [x, y]; },
     setWeather: function (wx, rate, lapse) { st.wx = wx; if (rate != null) st.rate = rate; if (lapse != null) st.lapse = lapse; if (real) real.weather(st); },
     setDepth: function (inches) { st.depth = inches; if (real) real.depth(inches); },
+    plow: function () { if (real) real.plow(); },
     shot: function () { draw(); return canvas.toDataURL('image/png'); },
     shotAt: function (name, w, h) {
       var keep = { p: camera.position.clone(), t: controls.target.clone(), fov: camera.fov, a: camera.aspect, roof: st.roof, elev: st.elev };

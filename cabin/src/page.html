@@ -67,6 +67,10 @@
           </div>
           <label class="slider wide"><span id="rate-l">Snowfall</span><input type="range" id="rate" min="0.25" max="3" step="0.25" value="1" aria-label="How hard it snows or rains" disabled><output id="rate-out">None</output></label>
           <label class="slider wide"><span>On the ground</span><input type="range" id="depth" min="2" max="72" step="1" value="16" aria-label="Snow depth on the ground, inches"><output id="depth-out">16 in</output></label>
+          <div class="cutrow" id="plowrow">
+            <span class="mini">Driveway: <span id="drive-out">plowed</span></span>
+            <div class="seg"><button type="button" class="segbtn sm" id="plow" disabled>Plow it</button></div>
+          </div>
           <div class="cutrow">
             <span class="mini">Snow builds up</span>
             <div class="seg" role="group" aria-label="How fast the snow builds up">

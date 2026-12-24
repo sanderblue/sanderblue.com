@@ -68,6 +68,7 @@ var APP = (function () {
     $('rate').disabled = !precip; $('rate').value = st.rate;
     $('rate-out').textContent = !precip ? 'None' : winter ? st.rate + ' in/hr' : st.rate < 1 ? 'Light' : st.rate < 2 ? 'Steady' : 'Heavy';
     $('depth').disabled = !winter; $('depth').value = st.depth; $('depth-out').textContent = winter ? st.depth + ' in' : 'None';
+    $('plowrow').hidden = !winter; $('plow').disabled = !(st.drive >= 1); $('drive-out').textContent = st.drive >= 1 ? st.drive + ' in of new snow' : 'plowed';
     document.querySelectorAll('[data-lapse]').forEach(function (b) { b.disabled = !(winter && precip); b.setAttribute('aria-pressed', String(+b.dataset.lapse === st.lapse)); });
   }
   function setWeather(wx) {
@@ -266,13 +267,14 @@ var APP = (function () {
         onState: syncToggles,
         onFlyby: flybyState,
         onWalk: walkState,
-        onDepth: function (d) { $('depth').value = d; $('depth-out').textContent = d + ' in'; } // snow building up moves the slider
+        onDepth: function () { syncWeather(); } // snow building up moves the slider and fills the drive
       });
       $('flyby').hidden = false;
       syncToggles(); sunText(); renderLayers();
       $('hour').addEventListener('input', function () { A.viewer.state.hour = parseFloat(this.value); sunText(); });
       $('explode').addEventListener('input', function () { A.viewer.setExplode(this.value / 100); $('explode-out').textContent = this.value + '%'; });
       $('cutpos').addEventListener('input', function () { A.viewer.setCut(A.viewer.state.cut, parseFloat(this.value)); });
+      $('plow').addEventListener('click', function () { A.viewer.plow(); });
       $('rate').addEventListener('input', function () { A.viewer.setWeather(A.viewer.state.wx, parseFloat(this.value)); syncWeather(); });
       $('depth').addEventListener('input', function () {
         A.viewer.setDepth(parseFloat(this.value));

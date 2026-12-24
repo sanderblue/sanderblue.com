@@ -314,6 +314,36 @@ try {
     return p.join('; ');
   });
 
+  await check('Snow builds up on the plowed drive while it snows, and Plow it clears it, prints and all', async () => {
+    await load();
+    const r = await run(`${FEED}
+      var x = null, z, out = {};
+      function bare(a, b) { var g = R.ground(a, b); return !g.blocked && g.sink === 0; }
+      for (var a = -100; a < 0 && x === null; a += 1) for (var b = -40; b < 40 && x === null; b += 1) if ([[0, 0], [3, 0], [-3, 0], [0, 3], [0, -3]].every(function (o) { return bare(a + o[0], b + o[1]); })) { x = a; z = b; }
+      if (x === null) return 'no plowed gravel found';
+      var y0 = R.ground(x, z).y, f0 = W().fallen;
+      v.setWeather('precip', 3, 360); secs(20);
+      out.fell = W().fallen - f0; out.drive = W().drive; out.told = st.drive; out.rise = R.ground(x, z).y - y0; out.sink = R.ground(x, z).sink;
+      out.print = R.foot(x, z, 0, 1, false); var i = R.debug().foot.n - 1, A = R.debug().foot.a; out.onDrive = A.aD.getW(i);
+      v.setWeather('clear'); v.plow();
+      out.after = { drive: W().drive, told: st.drive, rise: R.ground(x, z).y - y0, sink: A.aS.getX(i) };
+      v.setWeather('precip', 3, 360); secs(10); out.again = A.aS.getX(i); out.uPlow = R.debug().foot.U.uPlow.value;
+      season('summer'); out.summer = R.debug().foot.U.uPlow.value; season('winter');
+      return out;`);
+    if (typeof r === 'string') return r;
+    const p = [];
+    if (!(r.fell > 4) || Math.abs(r.drive - r.fell) > 0.01) p.push(`${r.drive.toFixed(2)} in on the drive after ${r.fell.toFixed(2)} in fell`);
+    if (r.told !== Math.round(r.drive)) p.push(`the card says ${r.told} in, the drive has ${r.drive.toFixed(1)}`);
+    if (Math.abs(r.rise - r.drive / 12) > 0.01) p.push(`the walker stands ${(r.rise * 12).toFixed(2)} in higher on ${r.drive.toFixed(2)} in`);
+    if (!(r.sink > 0.2)) p.push(`a boot sinks ${(r.sink * 12).toFixed(1)} in into the drive's new snow`);
+    if (r.print !== true || r.onDrive !== 1) p.push(`a print on the drive's snow: ${r.print}, on the drive: ${r.onDrive}`);
+    const a = r.after;
+    if (a.drive !== 0 || a.told !== 0 || Math.abs(a.rise) > 0.001 || a.sink !== 0) p.push(`after plowing: ${JSON.stringify(a)}`);
+    if (r.again !== 0 || !(r.uPlow > 0.1)) p.push(`snow after the plow: the old print's sink ${r.again}, ${(r.uPlow * 12).toFixed(1)} in back on the drive`);
+    if (r.summer !== 0) p.push(`the drive keeps ${r.summer} ft of snow in summer`);
+    return p.join('; ');
+  });
+
   await check('Footprints fill in as the snow falls, and fresh powder takes a boot deeper', async () => {
     await load();
     // how much the print changes the picture of it, seen from 3 ft straight above: the mean change of a pixel (0 to 255)
