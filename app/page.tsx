@@ -24,6 +24,7 @@ export default function Home() {
             <div className="flex gap-3 justify-start text-muted-foreground">
               <a
                 href="https://github.com/sanderblue"
+                data-social="github"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="h-8 w-8 p-0 flex items-center justify-left hover:text-foreground transition-colors"
@@ -32,6 +33,7 @@ export default function Home() {
               </a>
               <a
                 href="https://www.linkedin.com/in/sanderblue/"
+                data-social="linkedin"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="h-8 w-8 p-0 flex items-center justify-left hover:text-foreground transition-colors"
@@ -40,6 +42,7 @@ export default function Home() {
               </a>
               <a
                 href="https://x.com/SanderBlue"
+                data-social="x"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="h-8 w-8 p-0 flex items-center justify-left hover:text-foreground transition-colors"
@@ -50,6 +53,7 @@ export default function Home() {
               </a>
               <a
                 href="https://www.instagram.com/sanderazul"
+                data-social="instagram"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="h-8 w-8 p-0 flex items-center justify-left hover:text-foreground transition-colors"
@@ -58,6 +62,7 @@ export default function Home() {
               </a>
               <a
                 href="mailto:sblue@sanderblue.com"
+                data-social="email"
                 className="h-8 w-8 p-0 flex items-center justify-left hover:text-foreground transition-colors"
               >
                 <Mail className="w-4 h-4" />
